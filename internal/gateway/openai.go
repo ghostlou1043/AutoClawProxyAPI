@@ -74,14 +74,16 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	hb := startJSONHeartbeat(w)
 	payload, _, err := s.executeChatWithFailover(r.Context(), meta.Model, rawBody, stickyKey)
+	hb.Stop()
 	if err != nil {
 		writeOpenAIUpstreamError(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(payload)
+	_, _ = hb.Write(payload)
 }
 
 // handleResponses 实现 OpenAI 兼容的 POST /v1/responses（含非流式与流式事件转换）。
@@ -140,7 +142,10 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	hb := startJSONHeartbeat(w)
 	payload, _, err := s.executeChatWithFailover(r.Context(), model, chatBody, stickyKey)
+	hb.Stop()
 	if err != nil {
 		writeOpenAIUpstreamError(w, err)
 		return
@@ -150,9 +155,8 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusBadGateway, "server_error", "转换 Responses 响应失败: "+err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(converted)
+	_, _ = hb.Write(converted)
 }
 
 func (s *Server) streamOpenAIPassthrough(w http.ResponseWriter, body io.Reader, _ *accounts.Account) {
@@ -181,7 +185,29 @@ func (s *Server) streamOpenAIPassthrough(w http.ResponseWriter, body io.Reader, 
 }
 
 // executeChatWithFailover 执行带短时会话粘性、指数退避与自动切号故障转移的非流式对话请求。
+//
+// 主路径为内部流式聚合（见 nonstream.go）：先改发 stream:true，聚合 SSE
+// 后返回标准 JSON，规避上游 stream:false 不投递用户消息的缺陷。
+// 仅在两种情况下回退到直接非流式请求：流式聚合收到 0 帧，或流式
+// 请求报客户端类错误（个别模型不支持 stream 参数）。限流/额度/
+// 瞬态错误不回退，避免重复消耗。
 func (s *Server) executeChatWithFailover(ctx context.Context, requestedModel string, chatBody []byte, stickyKey string) ([]byte, *accounts.Account, error) {
+	payload, acc, chunks, err := s.executeChatNonStreamViaStream(ctx, requestedModel, chatBody, stickyKey)
+	if err == nil {
+		return payload, acc, nil
+	}
+	if chunks == 0 || isClientUpstreamError(err) {
+		if s.logger != nil {
+			s.logger.Warn("Gateway", "非流式内部流式聚合未成功（chunks=%d err=%v），回退直接非流式请求", chunks, err)
+		}
+		return s.executeChatDirectWithFailover(ctx, requestedModel, chatBody, stickyKey)
+	}
+	return nil, nil, err
+}
+
+// executeChatDirectWithFailover 直接向上游发 stream:false 的非流式请求
+// （旧 executeChatWithFailover 的原实现，现仅作内部流式聚合失败时的回退）。
+func (s *Server) executeChatDirectWithFailover(ctx context.Context, requestedModel string, chatBody []byte, stickyKey string) ([]byte, *accounts.Account, error) {
 	targets, err := s.resolveRouteTargets(requestedModel)
 	if err != nil {
 		return nil, nil, err

@@ -65,7 +65,10 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	hb := startJSONHeartbeat(w)
 	payload, _, err := s.executeChatWithFailover(r.Context(), model, chatBody, stickyKey)
+	hb.Stop()
 	if err != nil {
 		writeAnthropicUpstreamError(w, err)
 		return
@@ -75,9 +78,8 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 		writeAnthropicError(w, http.StatusBadGateway, "api_error", "转换 Anthropic 响应失败: "+err.Error())
 		return
 	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(converted)
+	_, _ = hb.Write(converted)
 }
 
 func writeAnthropicError(w http.ResponseWriter, status int, errType, message string) {

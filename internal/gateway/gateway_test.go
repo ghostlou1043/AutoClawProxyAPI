@@ -184,12 +184,14 @@ func TestGatewayAuthFailoverAndPerAccountProxy(t *testing.T) {
 		return nil
 	})
 
-	// 1. Bearer 鉴权 + /v1/chat/completions 自动切号验证
+	// 1. Bearer 鉴权 + /v1/chat/completions 自动切号验证。
+	// 注意：非流式请求现内部改走流式再聚合，因此切号成功后拿到的是
+	// 上游流式分支的 "你好世界"，而非直接非流式分支的 "网关回复正常"。
 	chatReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"glm-5.3-flash","messages":[{"role":"user","content":"测试"}]}`))
 	chatReq.Header.Set("Authorization", "Bearer "+vkey)
 	chatRec := httptest.NewRecorder()
 	handler.ServeHTTP(chatRec, chatReq)
-	if chatRec.Code != http.StatusOK || !strings.Contains(chatRec.Body.String(), "网关回复正常") {
+	if chatRec.Code != http.StatusOK || !strings.Contains(chatRec.Body.String(), "你好世界") {
 		t.Fatalf("故障切号后应成功响应，实际 status=%d body=%s", chatRec.Code, chatRec.Body.String())
 	}
 	if upstreamHits.Load() != 2 {
