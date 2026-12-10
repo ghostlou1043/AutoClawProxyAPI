@@ -22,6 +22,9 @@ var ErrNoActiveAccount = errors.New("账号池中暂无有效账号")
 type RouteTarget struct {
 	Region        protocol.Region
 	UpstreamModel string
+	// MaxOutputTokens 为该模型在模型目录中的单次输出上限；0 表示目录中
+	// 未收录（透传模型），不做封顶约束。
+	MaxOutputTokens int64
 }
 
 // PublicModelItem 表示对外 /v1/models 与控制台展示的模型条目。
@@ -286,25 +289,25 @@ func (r *Router) resolveSingleSpec(spec string) []RouteTarget {
 		if raw == "" {
 			return nil
 		}
-		return []RouteTarget{{Region: protocol.RegionCN, UpstreamModel: raw}}
+		return []RouteTarget{{Region: protocol.RegionCN, UpstreamModel: raw, MaxOutputTokens: r.maxOutputForModel(protocol.RegionCN, raw)}}
 	}
 	if strings.HasPrefix(low, protocol.ChannelGlobal+":") {
 		raw := strings.TrimSpace(spec[len(protocol.ChannelGlobal)+1:])
 		if raw == "" {
 			return nil
 		}
-		return []RouteTarget{{Region: protocol.RegionGlobal, UpstreamModel: raw}}
+		return []RouteTarget{{Region: protocol.RegionGlobal, UpstreamModel: raw, MaxOutputTokens: r.maxOutputForModel(protocol.RegionGlobal, raw)}}
 	}
 
 	// 裸模型名自动匹配已同步目录中存在该模型的区域
-	inCN := r.hasModelInRegion(protocol.RegionCN, spec)
-	inGlobal := r.hasModelInRegion(protocol.RegionGlobal, spec)
+	cnMeta, inCN := r.modelMetaInRegion(protocol.RegionCN, spec)
+	globalMeta, inGlobal := r.modelMetaInRegion(protocol.RegionGlobal, spec)
 
 	switch {
 	case inCN && inGlobal:
 		targets := []RouteTarget{
-			{Region: protocol.RegionCN, UpstreamModel: spec},
-			{Region: protocol.RegionGlobal, UpstreamModel: spec},
+			{Region: protocol.RegionCN, UpstreamModel: spec, MaxOutputTokens: cnMeta.MaxOutputTokens},
+			{Region: protocol.RegionGlobal, UpstreamModel: spec, MaxOutputTokens: globalMeta.MaxOutputTokens},
 		}
 		r.mu.Lock()
 		offset := int(r.aliasRR["bare:"+low] % 2)
@@ -315,9 +318,9 @@ func (r *Router) resolveSingleSpec(spec string) []RouteTarget {
 		}
 		return targets
 	case inCN:
-		return []RouteTarget{{Region: protocol.RegionCN, UpstreamModel: spec}}
+		return []RouteTarget{{Region: protocol.RegionCN, UpstreamModel: spec, MaxOutputTokens: cnMeta.MaxOutputTokens}}
 	case inGlobal:
-		return []RouteTarget{{Region: protocol.RegionGlobal, UpstreamModel: spec}}
+		return []RouteTarget{{Region: protocol.RegionGlobal, UpstreamModel: spec, MaxOutputTokens: globalMeta.MaxOutputTokens}}
 	default:
 		// 未在已同步目录中命中的透传模型：只要该区仍有活跃账号就下发目标。
 		// 冷却/暂时无就绪账号属于调度层状态，由网关以 503 表达，不能在这里判定为「模型不存在」。
@@ -332,18 +335,32 @@ func (r *Router) resolveSingleSpec(spec string) []RouteTarget {
 	}
 }
 
-func (r *Router) hasModelInRegion(region protocol.Region, modelID string) bool {
+// modelMetaInRegion 在已同步目录中查找指定区域的模型元信息（未收录返回 false）。
+func (r *Router) modelMetaInRegion(region protocol.Region, modelID string) (protocol.ModelMeta, bool) {
 	if !r.hasActiveAccount(region) {
-		return false
+		return protocol.ModelMeta{}, false
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	for _, m := range r.modelsByRegion[region] {
 		if strings.EqualFold(m.ID, modelID) {
-			return true
+			return m, true
 		}
 	}
-	return false
+	return protocol.ModelMeta{}, false
+}
+
+func (r *Router) hasModelInRegion(region protocol.Region, modelID string) bool {
+	_, ok := r.modelMetaInRegion(region, modelID)
+	return ok
+}
+
+// maxOutputForModel 返回模型目录中的单次输出上限；未收录返回 0（不封顶）。
+func (r *Router) maxOutputForModel(region protocol.Region, modelID string) int64 {
+	if m, ok := r.modelMetaInRegion(region, modelID); ok {
+		return m.MaxOutputTokens
+	}
+	return 0
 }
 
 // ListAllModelsForAdmin 返回控制台模型路由管理视图（仅包含存在有效账号且已同步成功的区域模型）。

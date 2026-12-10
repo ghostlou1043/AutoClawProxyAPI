@@ -17,6 +17,9 @@ type ChatRequest struct {
 	Token   string
 	Model   string
 	Body    []byte
+	// MaxOutputTokens 为路由目标模型的单次输出上限（来自模型目录）；
+	// 大于 0 时出站体 max_tokens 按其封顶，防止超出模型上限被拒。
+	MaxOutputTokens int64
 }
 
 // ChatCompletion 执行非流式对话补全，返回上游原始 OpenAI 兼容 JSON 响应。
@@ -25,7 +28,7 @@ func ChatCompletion(ctx context.Context, client *http.Client, req ChatRequest) (
 		client = &http.Client{Timeout: defaultChatTimeout}
 	}
 	endpoint := req.BaseURL + PathChat
-	prepared := PrepareOutboundChatBody(req.Body, req.Model)
+	prepared := PrepareOutboundChatBodyWithCap(req.Body, req.Model, req.MaxOutputTokens)
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(prepared))
 	if err != nil {
@@ -67,7 +70,7 @@ func ChatCompletionStream(ctx context.Context, client *http.Client, req ChatRequ
 		client = &http.Client{}
 	}
 	endpoint := req.BaseURL + PathChat
-	prepared := PrepareOutboundChatBody(req.Body, req.Model)
+	prepared := PrepareOutboundChatBodyWithCap(req.Body, req.Model, req.MaxOutputTokens)
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(prepared))
 	if err != nil {

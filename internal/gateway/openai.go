@@ -217,6 +217,7 @@ func (s *Server) executeChatDirectWithFailover(ctx context.Context, requestedMod
 	maxAttempts := max(1, retryCfg.MaxRetries+1)
 	triedAccounts := make(map[string]bool)
 	var lastErr error
+	deepCleaned := false
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		acc, target, ok := s.pickNextAccount(targets, stickyKey, triedAccounts)
@@ -242,10 +243,11 @@ func (s *Server) executeChatDirectWithFailover(ctx context.Context, requestedMod
 			continue
 		}
 		respBytes, errCall := protocol.ChatCompletion(ctx, client, protocol.ChatRequest{
-			BaseURL: baseURL,
-			Token:   acc.Cred.AccessToken,
-			Model:   target.UpstreamModel,
-			Body:    chatBody,
+			BaseURL:         baseURL,
+			Token:           acc.Cred.AccessToken,
+			Model:           target.UpstreamModel,
+			Body:            chatBody,
+			MaxOutputTokens: target.MaxOutputTokens,
 		})
 		if errCall == nil {
 			s.pool.ReportSuccess(acc.ID)
@@ -259,6 +261,22 @@ func (s *Server) executeChatDirectWithFailover(ctx context.Context, requestedMod
 			if s.logger != nil {
 				s.logger.Warn("Gateway", "账号 [%s] (%s) 调用模型 %s 失败 [%s]: %s",
 					acc.Cred.DisplayLabel(), target.Region, target.UpstreamModel, uerr.Kind, uerr.Message)
+			}
+			if uerr.Kind == protocol.ErrorKindClient && s.logger != nil {
+				s.logger.Warn("Gateway", "账号 [%s] (%s) 客户端类错误(HTTP %d) 请求摘要: %s",
+					acc.Cred.DisplayLabel(), target.Region, uerr.HTTPStatus, summarizeChatBody(chatBody))
+			}
+			// 406 兜底：上游对请求体内容预校验不过时返回空响应 406（客户端类、不切号）。
+			// 对请求体做一次深度清洗后重试（仅兜底一次，不消耗切号次数）。
+			if uerr.HTTPStatus == http.StatusNotAcceptable && uerr.Kind == protocol.ErrorKindClient && !deepCleaned {
+				deepCleaned = true
+				chatBody = protocol.DeepCleanChatBody(chatBody)
+				if s.logger != nil {
+					s.logger.Warn("Gateway", "账号 [%s] 上游 406，已深度清洗请求体后重试: %s",
+						acc.Cred.DisplayLabel(), summarizeChatBody(chatBody))
+				}
+				attempt--
+				continue
 			}
 			if !uerr.ShouldFailover() {
 				return nil, nil, uerr
@@ -289,6 +307,7 @@ func (s *Server) executeChatStreamWithFailover(ctx context.Context, requestedMod
 	maxAttempts := max(1, retryCfg.MaxRetries+1)
 	triedAccounts := make(map[string]bool)
 	var lastErr error
+	deepCleaned := false
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		acc, target, ok := s.pickNextAccount(targets, stickyKey, triedAccounts)
@@ -314,10 +333,11 @@ func (s *Server) executeChatStreamWithFailover(ctx context.Context, requestedMod
 			continue
 		}
 		resp, errCall := protocol.ChatCompletionStream(ctx, client, protocol.ChatRequest{
-			BaseURL: baseURL,
-			Token:   acc.Cred.AccessToken,
-			Model:   target.UpstreamModel,
-			Body:    chatBody,
+			BaseURL:         baseURL,
+			Token:           acc.Cred.AccessToken,
+			Model:           target.UpstreamModel,
+			Body:            chatBody,
+			MaxOutputTokens: target.MaxOutputTokens,
 		})
 		if errCall == nil {
 			s.pool.ReportSuccess(acc.ID)
@@ -331,6 +351,22 @@ func (s *Server) executeChatStreamWithFailover(ctx context.Context, requestedMod
 			if s.logger != nil {
 				s.logger.Warn("Gateway", "账号 [%s] (%s) 流式调用模型 %s 失败 [%s]: %s",
 					acc.Cred.DisplayLabel(), target.Region, target.UpstreamModel, uerr.Kind, uerr.Message)
+			}
+			if uerr.Kind == protocol.ErrorKindClient && s.logger != nil {
+				s.logger.Warn("Gateway", "账号 [%s] (%s) 客户端类错误(HTTP %d) 请求摘要: %s",
+					acc.Cred.DisplayLabel(), target.Region, uerr.HTTPStatus, summarizeChatBody(chatBody))
+			}
+			// 406 兜底：上游对请求体内容预校验不过时返回空响应 406（客户端类、不切号）。
+			// 对请求体做一次深度清洗后重试（仅兜底一次，不消耗切号次数）。
+			if uerr.HTTPStatus == http.StatusNotAcceptable && uerr.Kind == protocol.ErrorKindClient && !deepCleaned {
+				deepCleaned = true
+				chatBody = protocol.DeepCleanChatBody(chatBody)
+				if s.logger != nil {
+					s.logger.Warn("Gateway", "账号 [%s] 上游 406，已深度清洗请求体后重试: %s",
+						acc.Cred.DisplayLabel(), summarizeChatBody(chatBody))
+				}
+				attempt--
+				continue
 			}
 			if !uerr.ShouldFailover() {
 				return nil, nil, uerr

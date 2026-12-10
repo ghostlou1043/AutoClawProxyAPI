@@ -18,6 +18,9 @@ build/
 .zcodeignore
 *.zip
 
+# 本地诊断样本与临时目录（不入库）
+tmp/
+
 # 运行时配置与敏感凭证文件
 config.json
 proxies.json

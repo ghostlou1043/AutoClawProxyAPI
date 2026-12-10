@@ -144,6 +144,10 @@ func extractAnthropicSystemText(raw any) string {
 				continue
 			}
 			if text, ok := m["text"].(string); ok && text != "" {
+				// 剥离 Claude Code 注入的计费遥测行（对上游无意义且易被风控采样）。
+				if strings.HasPrefix(strings.TrimSpace(text), "x-anthropic-billing-header:") {
+					continue
+				}
 				parts = append(parts, text)
 			}
 		}

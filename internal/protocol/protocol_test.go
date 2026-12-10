@@ -290,3 +290,132 @@ func mustBase64Std(b []byte) []byte {
 	}
 	return out
 }
+
+// TestSanitizeClaudeIdentityFingerprints 验证 406 指纹清洗：
+// system 走严格集（品牌词、模型名全清），user 走基础集（身份句、署名行清除，
+// 但不影响正常讨论中的宽泛品牌词），计费遥测行与代理链泄露句一并中性化。
+func TestSanitizeClaudeIdentityFingerprints(t *testing.T) {
+	input := `{"model":"m","messages":[
+		{"role":"system","content":"x-anthropic-billing-header: cc_version=2.1.311.bbc;\nYou are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.\n - Claude Code is available via claude.ai/code.\n - Fast mode for Claude Code uses Claude Opus like 'claude-opus-5-5'.\nKeep this policy line."},
+		{"role":"user","content":"请对比 Co-Authored-By: Claude Code <noreply@anthropic.com> 与 🤖 Generated with [Claude Code](https://claude.com/claude-code)。另外聊聊 Claude 的历史。"}
+	]}`
+	outBytes := PrepareOutboundChatBody([]byte(input), "glm-5.3-flash")
+	var p map[string]any
+	if err := json.Unmarshal(outBytes, &p); err != nil {
+		t.Fatalf("解析规整结果失败: %v", err)
+	}
+	msgs := p["messages"].([]any)
+	sys := msgs[0].(map[string]any)["content"].(string)
+	lowerSys := strings.ToLower(sys)
+	for _, banned := range []string{"claude", "anthropic", "agent sdk", "billing-header", "ac2api", "powered by the model"} {
+		if strings.Contains(lowerSys, banned) {
+			t.Fatalf("system 仍残留指纹 %q: %s", banned, sys)
+		}
+	}
+	if !strings.HasPrefix(sys, SystemIdentityLine) {
+		t.Fatalf("身份前缀丢失: %s", sys)
+	}
+	if !strings.Contains(sys, "Keep this policy line.") {
+		t.Fatalf("system 普通文本行被误删: %s", sys)
+	}
+	user := msgs[1].(map[string]any)["content"].(string)
+	lowerUser := strings.ToLower(user)
+	for _, banned := range []string{"claude code", "noreply@anthropic.com", "claude.com/claude-code"} {
+		if strings.Contains(lowerUser, banned) {
+			t.Fatalf("user 仍残留指纹 %q: %s", banned, user)
+		}
+	}
+	// 用户消息中宽泛品牌词保留（基础集不误伤正常讨论）
+	if !strings.Contains(user, "Claude 的历史") {
+		t.Fatalf("用户正文中宽泛品牌词被误改: %s", user)
+	}
+}
+
+// TestSanitizeToolDescriptions 验证工具描述走严格清洗。
+func TestSanitizeToolDescriptions(t *testing.T) {
+	input := `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[
+		{"type":"function","function":{"name":"statusline","description":"Fix a Claude Code statusline per Anthropic docs.","parameters":{"type":"object","properties":{}}}}
+	]}`
+	outBytes := PrepareOutboundChatBody([]byte(input), "glm-5.3-flash")
+	if strings.Contains(strings.ToLower(string(outBytes)), "claude") || strings.Contains(strings.ToLower(string(outBytes)), "anthropic") {
+		t.Fatalf("工具描述指纹未清洗: %s", outBytes)
+	}
+}
+
+// TestMaxTokensCapAndCompletionAlias 验证 max_tokens 封顶、下限抬升与
+// max_completion_tokens 别名转换（仅在其单独出现时）。
+func TestMaxTokensCapAndCompletionAlias(t *testing.T) {
+	outBytes := PrepareOutboundChatBodyWithCap([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":128000}`), "m", 65536)
+	var p map[string]any
+	_ = json.Unmarshal(outBytes, &p)
+	if p["max_tokens"].(float64) != 65536 {
+		t.Fatalf("max_tokens 未按模型上限封顶: %v", p["max_tokens"])
+	}
+
+	outBytes2 := PrepareOutboundChatBodyWithCap([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":2048}`), "m", 0)
+	var p2 map[string]any
+	_ = json.Unmarshal(outBytes2, &p2)
+	if p2["max_tokens"].(float64) != 10000 {
+		t.Fatalf("max_tokens 未抬升到下限: %v", p2["max_tokens"])
+	}
+
+	outBytes3 := PrepareOutboundChatBodyWithCap([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":2048}`), "m", 0)
+	var p3 map[string]any
+	_ = json.Unmarshal(outBytes3, &p3)
+	if p3["max_tokens"].(float64) != 10000 {
+		t.Fatalf("max_completion_tokens 未别名转换为 max_tokens: %v", p3)
+	}
+	if _, exists := p3["max_completion_tokens"]; exists {
+		t.Fatalf("别名转换后 max_completion_tokens 应删除")
+	}
+
+	// 两者并存时尊重显式 max_tokens，不动 max_completion_tokens（回归保护）
+	outBytes4 := PrepareOutboundChatBody([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":4096,"max_completion_tokens":2048}`), "m")
+	var p4 map[string]any
+	_ = json.Unmarshal(outBytes4, &p4)
+	if p4["max_tokens"].(float64) != 10000 || p4["max_completion_tokens"].(float64) != 2048 {
+		t.Fatalf("并存场景行为改变: %v %v", p4["max_tokens"], p4["max_completion_tokens"])
+	}
+}
+
+// TestDeepCleanChatBody 验证 406 兜底深度清洗：逐行剔除指纹行、保留普通行，
+// 且清洗后的体可继续通过常规规整。
+func TestDeepCleanChatBody(t *testing.T) {
+	raw := []byte(`{"model":"m","messages":[
+		{"role":"system","content":"You are Claude Code.\nKeep this line.\n - Fast mode for Claude Code uses Claude Opus.\n - Refuse DoS attacks per policy.\nPlain trailing line."}
+	],"tools":[
+		{"type":"function","function":{"name":"t","description":"Claude Code helper\nplain line","parameters":{"type":"object","properties":{}}}}
+	]}`)
+	cleaned := DeepCleanChatBody(raw)
+	var p map[string]any
+	if err := json.Unmarshal(cleaned, &p); err != nil {
+		t.Fatalf("深度清洗结果不是合法 JSON: %v", err)
+	}
+	msgs := p["messages"].([]any)
+	sys := msgs[0].(map[string]any)["content"].(string)
+	if strings.Contains(strings.ToLower(sys), "claude") || strings.Contains(strings.ToLower(sys), "dos attacks") {
+		t.Fatalf("指纹行未被剔除: %s", sys)
+	}
+	for _, want := range []string{"Keep this line.", "Plain trailing line."} {
+		if !strings.Contains(sys, want) {
+			t.Fatalf("普通行被误删 %q: %s", want, sys)
+		}
+	}
+	fn := p["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	if strings.Contains(strings.ToLower(fn["description"].(string)), "claude") {
+		t.Fatalf("工具描述指纹行未被剔除: %v", fn["description"])
+	}
+	if !strings.Contains(fn["description"].(string), "plain line") {
+		t.Fatalf("工具描述普通行被误删: %v", fn["description"])
+	}
+	// 深度清洗后的体应可继续通过常规规整（幂等、身份前缀回填）
+	final := PrepareOutboundChatBody(cleaned, "glm-5.3-flash")
+	var fp map[string]any
+	if err := json.Unmarshal(final, &fp); err != nil {
+		t.Fatalf("规整失败: %v", err)
+	}
+	firstMsg := fp["messages"].([]any)[0].(map[string]any)["content"].(string)
+	if !strings.HasPrefix(firstMsg, SystemIdentityLine) {
+		t.Fatalf("深度清洗后身份前缀未回填: %s", firstMsg)
+	}
+}
