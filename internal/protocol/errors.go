@@ -62,6 +62,11 @@ func IsQuotaBizCode(code int64) bool {
 	return code == BizCodeModelQuotaExhausted
 }
 
+// IsHighDemandBizCode 判断业务码是否为高峰限流码（账号未失效，短冷却即可）。
+func IsHighDemandBizCode(code int64) bool {
+	return code == BizCodeHighDemand
+}
+
 // errorPhraseRule 定义按响应文本关键词命中后的分级规则。
 type errorPhraseRule struct {
 	kind        ErrorKind
@@ -90,6 +95,15 @@ var errorClassifierTable = []errorPhraseRule{
 			"quota exceeded", "quota exhaust", "payment required", "not enough credit",
 			"insufficient balance", "balance not enough", "limit reached", "usage limit",
 			"余额不足", "额度不足", "积分不足", "积分用完", "额度用尽", "没有积分", "配额不足",
+		},
+	},
+	{
+		// 上游高峰限流（810001 常伴文案）：账号并未失效，短冷却并切号重试。
+		// 必须先于 HTTP 401/403 的会话失效兜底命中，否则账号会被误标失效。
+		kind:       ErrorKindSoftRate,
+		httpStatus: http.StatusTooManyRequests,
+		phrases: []string{
+			"experiencing high demand", "high demand right now", "try again shortly",
 		},
 	},
 	{
@@ -151,6 +165,18 @@ func ClassifyError(httpStatus int, bizCode int64, body string, retryAfter time.D
 			Message:     msg,
 			RetryAfter:  retryAfter,
 			ModelScoped: true,
+		}
+	}
+
+	// 高峰限流（810001）：上游会把它包裹在 HTTP 401/403 中返回，若落到状态码
+	// 兜底会被误判为会话失效并把账号打成失效；实际账号仍有效，仅需短冷却切号。
+	if IsHighDemandBizCode(bizCode) {
+		return &UpstreamError{
+			HTTPStatus: http.StatusTooManyRequests,
+			BizCode:    bizCode,
+			Kind:       ErrorKindSoftRate,
+			Message:    msg,
+			RetryAfter: retryAfter,
 		}
 	}
 

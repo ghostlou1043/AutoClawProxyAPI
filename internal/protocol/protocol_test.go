@@ -187,6 +187,45 @@ func TestClassifyQuotaExhaustedIsHardCredit(t *testing.T) {
 	}
 }
 
+func TestClassifyHighDemandIsSoftRate(t *testing.T) {
+	// 上游真实返回：810001 信封包裹在 HTTP 401/403 中，若落到状态码兜底会误判为会话失效
+	highDemandBody := `{"action":{"kind":"pay-view"},"code":810001,"image_url":"https://example.invalid/Frame.png","message":"We're experiencing high demand right now. Please try again shortly, or upgrade to a monthly subscription for priority access."}`
+
+	// 1. 403 包裹的信封（调用侧业务码为 0，需从 body 补提 810001）：应短冷却切号，绝不判失效
+	e1 := ClassifyError(http.StatusForbidden, 0, highDemandBody, 0)
+	if e1.Kind != ErrorKindSoftRate || e1.BizCode != BizCodeHighDemand {
+		t.Fatalf("403 包裹的 810001 高峰限流应归类为 soft_rate，实际: %+v", e1)
+	}
+	if e1.HTTPStatus != http.StatusTooManyRequests {
+		t.Fatalf("高峰限流 HTTPStatus 应归一为 429，实际: %d", e1.HTTPStatus)
+	}
+
+	// 2. 显式携带业务码
+	e2 := ClassifyError(http.StatusUnauthorized, BizCodeHighDemand, highDemandBody, 0)
+	if e2.Kind != ErrorKindSoftRate {
+		t.Fatalf("显式 810001 应归类为 soft_rate，实际: %+v", e2)
+	}
+
+	// 3. 仅命中高峰文案（无业务码，防上游改码）
+	e3 := ClassifyError(http.StatusForbidden, 0,
+		`{"message":"We're experiencing high demand right now. Please try again shortly."}`, 0)
+	if e3.Kind != ErrorKindSoftRate {
+		t.Fatalf("高峰限流文案应归类为 soft_rate，实际: %+v", e3)
+	}
+
+	// 4. 回归：真实登录失效码仍判定为会话失效
+	e4 := ClassifyError(http.StatusForbidden, BizCodeNotLoggedIn, "not logged in", 0)
+	if e4.Kind != ErrorKindSessionDead {
+		t.Fatalf("410000 仍应归类为会话失效，实际: %s", e4.Kind)
+	}
+
+	// 5. Retry-After 透传
+	e5 := ClassifyError(http.StatusTooManyRequests, BizCodeHighDemand, highDemandBody, 30*time.Second)
+	if e5.Kind != ErrorKindSoftRate || e5.RetryAfter != 30*time.Second {
+		t.Fatalf("Retry-After 应透传到 soft_rate 错误: %+v", e5)
+	}
+}
+
 func TestParseModelsConfigBothShapes(t *testing.T) {
 	topLevel := `{"models":[{"id":"glm-5","name":"GLM 5","creditConsumptionLevel":"中","input":["text","image"],"reasoning":true}]}`
 	m1, err := ParseModelsConfigJSON([]byte(topLevel), 200, RegionGlobal)

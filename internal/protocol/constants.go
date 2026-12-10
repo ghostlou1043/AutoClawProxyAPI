@@ -64,6 +64,10 @@ const (
 	// BizCodeModelQuotaExhausted 表示上游单个模型的免费额度已耗尽（需订阅会员继续使用）。
 	BizCodeModelQuotaExhausted = 810000
 
+	// BizCodeHighDemand 表示上游高峰限流（"high demand, try again shortly"）。
+	// 该码会包裹在 HTTP 401/403 中返回，但账号会话并未失效，仅需短冷却。
+	BizCodeHighDemand = 810001
+
 	// DefaultTokenTTL 是上游未显式返回 expires_in 时的令牌保守有效时长（28 天）。
 	DefaultTokenTTL = 28 * 24 * time.Hour
 )

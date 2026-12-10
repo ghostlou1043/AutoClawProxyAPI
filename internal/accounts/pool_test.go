@@ -131,6 +131,58 @@ func TestPoolRoundRobinCooldownAndFailover(t *testing.T) {
 	}
 }
 
+// TestPoolHighDemandNotDead 验证 810001 高峰限流（上游包裹在 401/403 中返回）
+// 只触发 soft_rate 短冷却并自动恢复，绝不把账号标记为会话失效。
+func TestPoolHighDemandNotDead(t *testing.T) {
+	dir := t.TempDir()
+	authDir := filepath.Join(dir, "auths")
+	dataDir := filepath.Join(dir, "data")
+	mgr, err := config.Load(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Update(func(c *config.Config) error {
+		c.AuthDir = authDir
+		c.DataDir = dataDir
+		c.Retry.ShortCooldownSec = 60
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(authDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(authDir, "autoclawglobal-h1.json"),
+		[]byte(`{"region":"global","accessToken":"tok-h1","userId":"h1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pool, err := NewPool(mgr, nil)
+	if err != nil {
+		t.Fatalf("创建账号池失败: %v", err)
+	}
+
+	highDemandBody := `{"action":{"kind":"pay-view"},"code":810001,"image_url":"https://example.invalid/Frame.png","message":"We're experiencing high demand right now. Please try again shortly, or upgrade to a monthly subscription for priority access."}`
+	pool.ReportErrorForModel("autoclawglobal-h1", "zai_glm-5.3-flash",
+		protocol.ClassifyError(http.StatusForbidden, 0, highDemandBody, 0))
+
+	acc, ok := pool.GetByID("autoclawglobal-h1")
+	if !ok {
+		t.Fatalf("账号不存在")
+	}
+	if acc.SessionDead {
+		t.Fatalf("810001 高峰限流不应把账号标记为会话失效")
+	}
+	if acc.CooldownKind != "soft_rate" {
+		t.Fatalf("810001 应触发 soft_rate 短冷却，实际: %q", acc.CooldownKind)
+	}
+	if !acc.CooldownUntil.After(time.Now()) {
+		t.Fatalf("应设置冷却截止时间: %+v", acc)
+	}
+	if acc.EffectiveStatus(time.Now()) == StatusDead {
+		t.Fatalf("高峰限流期间账号不应显示为失效: %s", acc.EffectiveStatus(time.Now()))
+	}
+}
+
 func TestPoolModelScopedQuotaCooldown(t *testing.T) {
 	dir := t.TempDir()
 	authDir := filepath.Join(dir, "auths")
