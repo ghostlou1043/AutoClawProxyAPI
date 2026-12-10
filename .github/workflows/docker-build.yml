@@ -3,7 +3,8 @@ name: Build and Push Multi-Arch Docker Image
 on:
   push:
     branches:
-      - main # 推送到 main 分支时触发
+      - main # 推送到 main 分支时触发（镜像标签 :main + :latest）
+      - test # 推送到 test 分支时触发（镜像标签 :test + :sha-xxxxxxx，不占用 :latest）
     tags:
       - 'v*' # 推送 v1.0.0 等标签时触发
   workflow_dispatch: # 允许在网页端手动点击触发
