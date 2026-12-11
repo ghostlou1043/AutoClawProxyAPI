@@ -394,6 +394,46 @@ func TestStripStoreField(t *testing.T) {
 	}
 }
 
+// TestSanitizeModelIdentityDeclaration 验证「身份声明句 + glm 模型名」的中性化：
+// 上游 WAF 按字面拦截 agent powered by the glm-…，须改写为 configured model。
+func TestSanitizeModelIdentityDeclaration(t *testing.T) {
+	cases := []struct{ in, wantContain, wantAbsent string }{
+		{"You are a coding agent powered by the glm-5.3-flash model.", "powered by the configured model", "powered by the glm-"},
+		{"You are a coding agent powered by the glm-5 model.", "powered by the configured model", "powered by the glm-"},
+		{"You are a coding agent, powered by the glm-5.3-flash model.", "powered by the configured model", "powered by the glm-"},
+		{"You are a coding agent powered by the ac2api/glm-5.3-flash model.", "powered by the configured model", "powered by the ac2api/glm-"},
+	}
+	for i, c := range cases {
+		outBytes := PrepareOutboundChatBody([]byte(`{"model":"m","messages":[{"role":"system","content":"`+c.in+`"}]}`), "m")
+		var p map[string]any
+		if err := json.Unmarshal(outBytes, &p); err != nil {
+			t.Fatalf("用例%d 解析失败: %v", i, err)
+		}
+		sys := p["messages"].([]any)[0].(map[string]any)["content"].(string)
+		if !strings.Contains(sys, c.wantContain) {
+			t.Fatalf("用例%d 声明句未中性化: %s", i, sys)
+		}
+		if strings.Contains(strings.ToLower(sys), c.wantAbsent) {
+			t.Fatalf("用例%d 仍残留触发模式 %q: %s", i, c.wantAbsent, sys)
+		}
+	}
+	// 裸模型名提及（无身份声明句式）不应被改写，保留正常语义
+	plain := PrepareOutboundChatBody([]byte(`{"model":"m","messages":[{"role":"user","content":"The glm-5.3-flash model is fast."}]}`), "m")
+	var pp map[string]any
+	_ = json.Unmarshal(plain, &pp)
+	msgs := pp["messages"].([]any)
+	var user string
+	for _, item := range msgs {
+		m := item.(map[string]any)
+		if m["role"] == "user" {
+			user = m["content"].(string)
+		}
+	}
+	if !strings.Contains(user, "glm-5.3-flash") {
+		t.Fatalf("正常提及模型名不应被改写: %s", user)
+	}
+}
+
 // TestMaxTokensCapAndCompletionAlias 验证 max_tokens 封顶、下限抬升与
 // max_completion_tokens 别名转换（仅在其单独出现时）。
 func TestMaxTokensCapAndCompletionAlias(t *testing.T) {

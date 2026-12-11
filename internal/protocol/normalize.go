@@ -149,6 +149,10 @@ var promptSanitizeRegexRules = []struct {
 	{regexp.MustCompile(`(?im)^\s*x-anthropic-billing-header:.*$`), ""},
 	// 模型链路指纹：暴露中转 provider 前缀的整句中性化。
 	{regexp.MustCompile(`(?i)you are powered by the model [0-9a-f][0-9a-f-]{7,63}:\S+`), "You are running on the configured model"},
+	// 模型身份声明句：上游 WAF 按「agent powered by the glm-」字面拦截防身份泄露
+	// （实测 "powered by the glm-5.3-flash model" 406，"powered by the ac2api/glm-..."
+	// 与裸模型名均放行），将声明句中的 glm 模型名中性化。
+	{regexp.MustCompile(`(?i)powered by the (?:[a-z0-9\-]+/)?glm-[a-z0-9.\-+_/]*(\s+model)?`), "powered by the configured model"},
 }
 
 // deepCleanLinePattern 匹配深度清洗时整行剔除的指纹关键词。
