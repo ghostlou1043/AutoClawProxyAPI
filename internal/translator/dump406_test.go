@@ -19,6 +19,7 @@ func TestDump406Samples(t *testing.T) {
 	files := []string{
 		"../../tmp/406_sample.json",
 		"../../tmp/406_sample2.json",
+		"../../tmp/406_sample3.json",
 	}
 	type residue map[string]int
 	totals := map[string]residue{}
