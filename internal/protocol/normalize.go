@@ -180,6 +180,8 @@ func PrepareOutboundChatBodyWithCap(rawBody []byte, targetModel string, maxOutpu
 		payload["model"] = m
 	}
 	delete(payload, "user")
+	// store 是 OpenAI 平台专有的会话存储开关，上游无此概念，属纯透传噪声字段。
+	delete(payload, "store")
 
 	normalizeMessagesForUpstream(payload)
 	sanitizeToolDefinitions(payload)

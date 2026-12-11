@@ -381,6 +381,19 @@ func TestSanitizeToolDescriptions(t *testing.T) {
 	}
 }
 
+// TestStripStoreField 验证 OpenAI 平台专有的 store 字段被剥离。
+func TestStripStoreField(t *testing.T) {
+	input := `{"model":"m","store":false,"messages":[{"role":"user","content":"hi"}]}`
+	outBytes := PrepareOutboundChatBody([]byte(input), "m")
+	var p map[string]any
+	if err := json.Unmarshal(outBytes, &p); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if _, exists := p["store"]; exists {
+		t.Fatalf("store 字段应被剥离: %s", outBytes)
+	}
+}
+
 // TestMaxTokensCapAndCompletionAlias 验证 max_tokens 封顶、下限抬升与
 // max_completion_tokens 别名转换（仅在其单独出现时）。
 func TestMaxTokensCapAndCompletionAlias(t *testing.T) {

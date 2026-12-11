@@ -11,8 +11,8 @@ import (
 var fingerprintPhrases = []string{
 	"claude code", "claude agent sdk", "anthropic", "claude.ai",
 	"x-anthropic-billing-header", "co-authored-by", "powered by the model",
-	"ac2api", "c2 frameworks", "credential testing", "exploit development",
-	"detection evasion", "dos attacks",
+	"ac2api", "deepseek harness", "c2 frameworks", "credential testing",
+	"exploit development", "detection evasion", "dos attacks",
 }
 
 // summarizeChatBody 生成用于客户端类错误（如上游 406）诊断的请求体摘要：
