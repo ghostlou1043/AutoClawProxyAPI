@@ -3,6 +3,7 @@ package gateway
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -16,28 +17,38 @@ var fingerprintPhrases = []string{
 }
 
 // summarizeChatBody 生成用于客户端类错误（如上游 406）诊断的请求体摘要：
-// 大小、消息角色序列、max_tokens/max_completion_tokens、工具数量与命中的指纹关键词计数。
-// 摘要只包含结构与关键词计数，不泄露消息正文。
+// 大小、顶层字段列表、消息角色序列、max_tokens/max_completion_tokens、
+// 工具数量与命中的指纹关键词计数。顶层字段列表用于暴露中间网关
+// （如 AxonHub）对请求体补充的字段。摘要只包含结构与关键词计数，不泄露消息正文。
 func summarizeChatBody(body []byte) string {
-	var payload struct {
-		Messages []struct {
-			Role string `json:"role"`
-		} `json:"messages"`
-		MaxTokens           any   `json:"max_tokens"`
-		MaxCompletionTokens any   `json:"max_completion_tokens"`
-		Tools               []any `json:"tools"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
 		return fmt.Sprintf("大小=%dB(非JSON)", len(body))
 	}
-	roles := make([]string, 0, len(payload.Messages))
-	for _, m := range payload.Messages {
-		roles = append(roles, m.Role)
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	roles := make([]string, 0, 8)
+	if msgs, ok := raw["messages"].([]any); ok {
+		for _, item := range msgs {
+			if m, ok := item.(map[string]any); ok {
+				if role, _ := m["role"].(string); role != "" {
+					roles = append(roles, role)
+				}
+			}
+		}
+	}
+	tools := 0
+	if t, ok := raw["tools"].([]any); ok {
+		tools = len(t)
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "大小=%dB 消息=%d[%s] max_tokens=%v max_completion_tokens=%v tools=%d",
-		len(body), len(payload.Messages), strings.Join(roles, ","),
-		payload.MaxTokens, payload.MaxCompletionTokens, len(payload.Tools))
+	fmt.Fprintf(&sb, "大小=%dB 字段=%v 消息=%d[%s] max_tokens=%v max_completion_tokens=%v tools=%d",
+		len(body), keys, len(roles), strings.Join(roles, ","),
+		raw["max_tokens"], raw["max_completion_tokens"], tools)
 
 	lower := strings.ToLower(string(body))
 	hits := make([]string, 0, len(fingerprintPhrases))
