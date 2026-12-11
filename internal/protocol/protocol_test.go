@@ -434,7 +434,7 @@ func TestMaxTokensCapAndCompletionAlias(t *testing.T) {
 // 且清洗后的体可继续通过常规规整。
 func TestDeepCleanChatBody(t *testing.T) {
 	raw := []byte(`{"model":"m","messages":[
-		{"role":"system","content":"You are Claude Code.\nKeep this line.\n - Fast mode for Claude Code uses Claude Opus.\n - Refuse DoS attacks per policy.\nPlain trailing line."}
+		{"role":"system","content":"You are Claude Code.\nKeep this line.\n - Fast mode for Claude Code uses Claude Opus.\n - Refuse DoS attacks per policy.\nCurrent DeepSeek Harness implementation checkout: D:\\Software\\\\dsh\\\\.\nPlain trailing line."}
 	],"tools":[
 		{"type":"function","function":{"name":"t","description":"Claude Code helper\nplain line","parameters":{"type":"object","properties":{}}}}
 	]}`)
@@ -445,7 +445,7 @@ func TestDeepCleanChatBody(t *testing.T) {
 	}
 	msgs := p["messages"].([]any)
 	sys := msgs[0].(map[string]any)["content"].(string)
-	if strings.Contains(strings.ToLower(sys), "claude") || strings.Contains(strings.ToLower(sys), "dos attacks") {
+	if strings.Contains(strings.ToLower(sys), "claude") || strings.Contains(strings.ToLower(sys), "dos attacks") || strings.Contains(strings.ToLower(sys), "deepseek") {
 		t.Fatalf("指纹行未被剔除: %s", sys)
 	}
 	for _, want := range []string{"Keep this line.", "Plain trailing line."} {

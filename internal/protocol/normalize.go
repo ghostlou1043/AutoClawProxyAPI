@@ -152,7 +152,9 @@ var promptSanitizeRegexRules = []struct {
 }
 
 // deepCleanLinePattern 匹配深度清洗时整行剔除的指纹关键词。
-var deepCleanLinePattern = regexp.MustCompile(`(?i)(claude|anthropic|powered by the model|c2 frameworks|credential testing|exploit development|detection evasion|dos attacks|supply chain compromise)`)
+// deepseek：上游为 GLM 系中转，实测请求体携带 DeepSeek 相关文本会触发 406，
+// 竞品品牌词按行剔除。
+var deepCleanLinePattern = regexp.MustCompile(`(?i)(claude|anthropic|deepseek|powered by the model|c2 frameworks|credential testing|exploit development|detection evasion|dos attacks|supply chain compromise)`)
 
 // PrepareOutboundChatBody 对出站对话请求体执行防 406 规整（不叠加模型输出上限约束）。
 func PrepareOutboundChatBody(rawBody []byte, targetModel string) []byte {
