@@ -136,6 +136,9 @@ func convertResponsesInputItems(items []any) []map[string]any {
 		}
 		typ, _ := item["type"].(string)
 		switch typ {
+		case "reasoning":
+			// Responses API 客户端回传的推理摘要项不具备 role，直接跳过，避免被误转为空 user 消息破坏对话角色序列
+			continue
 		case "function_call":
 			callID, _ := item["call_id"].(string)
 			if callID == "" {
@@ -149,20 +152,27 @@ func convertResponsesInputItems(items []any) []map[string]any {
 			if args == "" {
 				args = "{}"
 			}
-			out = append(out, map[string]any{
-				"role":    "assistant",
-				"content": nil,
-				"tool_calls": []map[string]any{
-					{
-						"id":   callID,
-						"type": "function",
-						"function": map[string]any{
-							"name":      name,
-							"arguments": args,
-						},
-					},
+			tc := map[string]any{
+				"id":   callID,
+				"type": "function",
+				"function": map[string]any{
+					"name":      name,
+					"arguments": args,
 				},
-			})
+			}
+			// OpenAI Chat Completions 要求同轮次的过渡文本与多个并行 tool_calls 合并在同一条 assistant 消息中，
+			// 且其后必须紧跟对应的 tool 响应消息，不能拆成多条连续的 assistant 消息。
+			if len(out) > 0 && out[len(out)-1]["role"] == "assistant" {
+				last := out[len(out)-1]
+				existing, _ := last["tool_calls"].([]map[string]any)
+				last["tool_calls"] = append(existing, tc)
+			} else {
+				out = append(out, map[string]any{
+					"role":       "assistant",
+					"content":    nil,
+					"tool_calls": []map[string]any{tc},
+				})
+			}
 		case "function_call_output":
 			callID, _ := item["call_id"].(string)
 			outputStr := ""
@@ -181,16 +191,57 @@ func convertResponsesInputItems(items []any) []map[string]any {
 			})
 		default:
 			role, _ := item["role"].(string)
+			// 跳过无 role 且无 content 的非 message 控制项（如 item_reference 等），防止凭空注入空 user 消息
+			if role == "" && item["content"] == nil && typ != "" && typ != "message" {
+				continue
+			}
 			if role == "" {
 				role = "user"
 			}
+			content := convertResponsesMessageContent(item["content"])
+			// 若连续出现多条 assistant 消息（例如 function_call 后尚未收到 tool 输出又出现 assistant 文本），
+			// 合并进前一条 assistant，避免拆分打断 tool_calls -> tool 的紧邻配对。
+			if role == "assistant" && len(out) > 0 && out[len(out)-1]["role"] == "assistant" {
+				out[len(out)-1]["content"] = mergeResponsesAssistantContent(out[len(out)-1]["content"], content)
+				continue
+			}
 			out = append(out, map[string]any{
 				"role":    role,
-				"content": convertResponsesMessageContent(item["content"]),
+				"content": content,
 			})
 		}
 	}
 	return out
+}
+
+func mergeResponsesAssistantContent(prev, next any) any {
+	nextStr, nextIsStr := next.(string)
+	if next == nil || (nextIsStr && nextStr == "") {
+		return prev
+	}
+	prevStr, prevIsStr := prev.(string)
+	if prev == nil || (prevIsStr && prevStr == "") {
+		return next
+	}
+	if prevIsStr && nextIsStr {
+		return prevStr + "\n" + nextStr
+	}
+	toParts := func(v any) []map[string]any {
+		switch tv := v.(type) {
+		case string:
+			if tv == "" {
+				return nil
+			}
+			return []map[string]any{{"type": "text", "text": tv}}
+		case []map[string]any:
+			return tv
+		default:
+			return nil
+		}
+	}
+	merged := append([]map[string]any{}, toParts(prev)...)
+	merged = append(merged, toParts(next)...)
+	return merged
 }
 
 func convertResponsesMessageContent(raw any) any {

@@ -185,3 +185,64 @@ func TestResponsesRequestResponseAndStream(t *testing.T) {
 		}
 	}
 }
+
+func TestResponsesParallelToolCallsAndReasoningMerge(t *testing.T) {
+	// 复现：同轮次 reasoning + assistant 文本 + 2 个并行 function_call + 2 个 function_call_output + 第 2 轮独立工具调用
+	reqJSON := `{
+		"model": "zai_auto",
+		"instructions": "系统指令",
+		"stream": true,
+		"input": [
+			{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "查一下天气和时间"}]},
+			{"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "先并行调用两个工具"}]},
+			{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "我帮你同时查一下"}]},
+			{"type": "function_call", "call_id": "call_1", "name": "get_weather", "arguments": "{\"city\":\"Beijing\"}"},
+			{"type": "function_call", "call_id": "call_2", "name": "get_time", "arguments": "{}"},
+			{"type": "function_call_output", "call_id": "call_1", "output": "晴 22C"},
+			{"type": "function_call_output", "call_id": "call_2", "output": "12:00"},
+			{"type": "reasoning", "id": "rs_2", "summary": []},
+			{"type": "function_call", "call_id": "call_3", "name": "log_event", "arguments": "{\"ok\":true}"},
+			{"type": "function_call_output", "call_id": "call_3", "output": "logged"}
+		]
+	}`
+	oaiBytes, _, _, err := ResponsesToOpenAIRequest([]byte(reqJSON))
+	if err != nil {
+		t.Fatalf("ResponsesToOpenAIRequest failed: %v", err)
+	}
+	var oai map[string]any
+	if err := json.Unmarshal(oaiBytes, &oai); err != nil {
+		t.Fatalf("unmarshal output failed: %v", err)
+	}
+	msgs := oai["messages"].([]any)
+	// 期望序列：[system, user, assistant(文本+call_1+call_2), tool(call_1), tool(call_2), assistant(call_3), tool(call_3)] 共 7 条
+	wantRoles := []string{"system", "user", "assistant", "tool", "tool", "assistant", "tool"}
+	if len(msgs) != len(wantRoles) {
+		t.Fatalf("消息数量不符: got %d, want %d, msgs=%s", len(msgs), len(wantRoles), string(oaiBytes))
+	}
+	for i, wantRole := range wantRoles {
+		gotRole := msgs[i].(map[string]any)["role"].(string)
+		if gotRole != wantRole {
+			t.Fatalf("msgs[%d].role=%q, want %q", i, gotRole, wantRole)
+		}
+	}
+
+	// 验证第 1 轮 assistant 同时保留了过渡文本和 2 个并行 tool_calls
+	firstAsst := msgs[2].(map[string]any)
+	if firstAsst["content"] != "我帮你同时查一下" {
+		t.Fatalf("第 1 轮 assistant content 丢失: %#v", firstAsst["content"])
+	}
+	tcs := firstAsst["tool_calls"].([]any)
+	if len(tcs) != 2 {
+		t.Fatalf("第 1 轮应合并为 2 个 tool_calls，实际: %d", len(tcs))
+	}
+	if tcs[0].(map[string]any)["id"] != "call_1" || tcs[1].(map[string]any)["id"] != "call_2" {
+		t.Fatalf("第 1 轮 tool_calls ID 顺序异常: %+v", tcs)
+	}
+
+	// 验证第 2 轮工具调用未与第 1 轮误合并
+	secondAsst := msgs[5].(map[string]any)
+	tcs2 := secondAsst["tool_calls"].([]any)
+	if len(tcs2) != 1 || tcs2[0].(map[string]any)["id"] != "call_3" {
+		t.Fatalf("第 2 轮 tool_calls 异常: %+v", tcs2)
+	}
+}
