@@ -32,25 +32,32 @@ import (
 const nonStreamHeartbeatInterval = 15 * time.Second
 
 // jsonHeartbeat 在非流式等待期间每 15 秒向客户端写一个空格并 Flush。
-// Stop 后调用 Write 写最终 JSON，写操作由同一把锁串行化，避免保活
-// 空格与最终 JSON 交错。注意：首个空格一旦写出，状态码即固定为 200，
-// 此后若上游报错，错误 JSON 仍会写出，但状态码无法再改——只影响
-// 15 秒后才失败的极少数请求。
+// Stop 会同步等待后台保活协程完全退出，彻底消除与最终响应/错误写入的并发竞态；
+// 同时跟踪 wrote 标志，若已写出过保活空格（状态码已提交为 200），写最终响应时
+// 自动跳过 WriteHeader，避免 Go net/http 打印 superfluous WriteHeader 警告。
 type jsonHeartbeat struct {
 	w       http.ResponseWriter
 	flusher http.Flusher
 	mu      sync.Mutex
+	wrote   bool
 	done    chan struct{}
+	exited  chan struct{}
 	once    sync.Once
 }
 
 func startJSONHeartbeat(w http.ResponseWriter) *jsonHeartbeat {
-	hb := &jsonHeartbeat{w: w, done: make(chan struct{})}
+	hb := &jsonHeartbeat{
+		w:      w,
+		done:   make(chan struct{}),
+		exited: make(chan struct{}),
+	}
 	hb.flusher, _ = w.(http.Flusher)
 	if hb.flusher == nil {
+		close(hb.exited)
 		return hb
 	}
 	go func() {
+		defer close(hb.exited)
 		ticker := time.NewTicker(nonStreamHeartbeatInterval)
 		defer ticker.Stop()
 		for {
@@ -59,8 +66,15 @@ func startJSONHeartbeat(w http.ResponseWriter) *jsonHeartbeat {
 				return
 			case <-ticker.C:
 				hb.mu.Lock()
+				select {
+				case <-hb.done:
+					hb.mu.Unlock()
+					return
+				default:
+				}
 				_, err := hb.w.Write([]byte(" "))
 				if err == nil {
+					hb.wrote = true
 					hb.flusher.Flush()
 				}
 				hb.mu.Unlock()
@@ -73,16 +87,45 @@ func startJSONHeartbeat(w http.ResponseWriter) *jsonHeartbeat {
 	return hb
 }
 
-// Stop 停止保活。调用方随后用 Write 写最终响应体。
+// Stop 停止保活并同步等待后台协程完全退出，保证此后对 ResponseWriter 的操作无竞态。
 func (hb *jsonHeartbeat) Stop() {
 	hb.once.Do(func() { close(hb.done) })
+	<-hb.exited
 }
 
-// Write 在保活锁下写出数据，保证空格不会插进 JSON 中间。
+// Write 在保活锁下写出原始字节，保证空格不会插进 JSON 中间。
 func (hb *jsonHeartbeat) Write(p []byte) (int, error) {
 	hb.mu.Lock()
 	defer hb.mu.Unlock()
+	hb.wrote = true
 	return hb.w.Write(p)
+}
+
+// WriteResponse 在保活锁下写出状态码与字节载荷；若保活阶段已写过空格则跳过 WriteHeader。
+func (hb *jsonHeartbeat) WriteResponse(status int, body []byte) {
+	hb.mu.Lock()
+	defer hb.mu.Unlock()
+	if !hb.wrote {
+		hb.w.WriteHeader(status)
+	}
+	hb.wrote = true
+	_, _ = hb.w.Write(body)
+}
+
+// WriteJSONObject 在保活锁下将对象编码为 JSON 写出（兼容已发送保活空格的场景）。
+func (hb *jsonHeartbeat) WriteJSONObject(status int, payload any) {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		body = []byte(`{"error":{"message":"marshal response failed","type":"server_error"}}`)
+	}
+	hb.mu.Lock()
+	defer hb.mu.Unlock()
+	if !hb.wrote {
+		hb.w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		hb.w.WriteHeader(status)
+	}
+	hb.wrote = true
+	_, _ = hb.w.Write(body)
 }
 
 // toStreamChatBody 把非流式请求体改写为流式：stream=true 并补齐
@@ -116,9 +159,11 @@ type sseChunk struct {
 		Index        int    `json:"index"`
 		FinishReason string `json:"finish_reason"`
 		Delta        struct {
-			Role      string `json:"role"`
-			Content   string `json:"content"`
-			ToolCalls []struct {
+			Role             string `json:"role"`
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
+			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
 				Type     string `json:"type"`
@@ -142,15 +187,20 @@ type sseChunk struct {
 // 文本内容按 choice 累加；tool_calls 按 index 合并片段；usage 取最后
 // 一帧携带的值（流式末尾帧带完整 usage）。
 func aggregateChatCompletionStream(body io.Reader, requestedModel string) ([]byte, int, error) {
+	return aggregateChatCompletionStreamWithOptions(body, requestedModel, false)
+}
+
+func aggregateChatCompletionStreamWithOptions(body io.Reader, requestedModel string, hideReasoning bool) ([]byte, int, error) {
 	var (
-		chunks   int
-		id       string
-		model    string
-		created  int64
-		contents = map[int]*bytes.Buffer{}
-		reasons  = map[int]string{}
-		tools    = map[int][]map[string]any{}
-		usage    map[string]any
+		chunks     int
+		id         string
+		model      string
+		created    int64
+		contents   = map[int]*bytes.Buffer{}
+		reasonings = map[int]*bytes.Buffer{}
+		reasons    = map[int]string{}
+		tools      = map[int][]map[string]any{}
+		usage      map[string]any
 	)
 	scanSSEData(body, func(data []byte) bool {
 		trimmed := bytes.TrimSpace(data)
@@ -176,6 +226,18 @@ func aggregateChatCompletionStream(body io.Reader, requestedModel string) ([]byt
 				contents[ch.Index] = &bytes.Buffer{}
 			}
 			contents[ch.Index].WriteString(ch.Delta.Content)
+			if !hideReasoning {
+				rText := ch.Delta.ReasoningContent
+				if rText == "" {
+					rText = ch.Delta.Reasoning
+				}
+				if rText != "" {
+					if _, ok := reasonings[ch.Index]; !ok {
+						reasonings[ch.Index] = &bytes.Buffer{}
+					}
+					reasonings[ch.Index].WriteString(rText)
+				}
+			}
 			if ch.FinishReason != "" {
 				reasons[ch.Index] = ch.FinishReason
 			}
@@ -218,6 +280,11 @@ func aggregateChatCompletionStream(body io.Reader, requestedModel string) ([]byt
 			content = buf.String()
 		}
 		msg := map[string]any{"role": "assistant", "content": content}
+		if !hideReasoning {
+			if rbuf, ok := reasonings[idx]; ok && rbuf.Len() > 0 {
+				msg["reasoning_content"] = rbuf.String()
+			}
+		}
 		if tc, ok := tools[idx]; ok && len(tc) > 0 {
 			msg["tool_calls"] = tc
 		}

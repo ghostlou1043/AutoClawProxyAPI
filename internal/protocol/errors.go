@@ -261,24 +261,44 @@ func ParseRetryAfter(headerVal string) time.Duration {
 	return 0
 }
 
-// DetectEnvelopeError 检测 JSON 业务信封 {"code": 非0, "msg": ...}。
+// DetectEnvelopeError 检测上游以 HTTP 200 返回的业务错误信封：
+//  1. 智谱/AutoClaw 信封：{"code": 非0, "msg": ...}
+//  2. Anthropic 风格信封：{"type": "error", "error": {"type": "...", "message": "..."}}
 func DetectEnvelopeError(body []byte) (int64, string, bool) {
 	var env struct {
 		Code    *int64 `json:"code"`
 		Msg     string `json:"msg"`
 		Message string `json:"message"`
+		Type    string `json:"type"`
+		Error   *struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
 	}
 	if err := json.Unmarshal(body, &env); err != nil {
 		return 0, "", false
 	}
-	if env.Code == nil || *env.Code == 0 {
-		return 0, "", false
+	if env.Code != nil && *env.Code != 0 {
+		msg := strings.TrimSpace(env.Msg)
+		if msg == "" {
+			msg = strings.TrimSpace(env.Message)
+		}
+		return *env.Code, msg, true
 	}
-	msg := strings.TrimSpace(env.Msg)
-	if msg == "" {
-		msg = strings.TrimSpace(env.Message)
+	if strings.EqualFold(strings.TrimSpace(env.Type), "error") && env.Error != nil {
+		msg := strings.TrimSpace(env.Error.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(env.Error.Type)
+		}
+		if msg == "" {
+			msg = "upstream returned error envelope"
+		}
+		if env.Error.Type != "" && !strings.Contains(strings.ToLower(msg), strings.ToLower(env.Error.Type)) {
+			msg = env.Error.Type + ": " + msg
+		}
+		return 0, msg, true
 	}
-	return *env.Code, msg, true
+	return 0, "", false
 }
 
 func truncateText(s string, maxRunes int) string {

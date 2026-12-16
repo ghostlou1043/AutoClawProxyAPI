@@ -40,7 +40,7 @@ func Render(info Info) string {
 	}
 	ver := strings.TrimSpace(info.Version)
 	if ver == "" {
-		ver = "v1.2.6"
+		ver = "v1.3.1"
 	}
 
 	checkinText := "未开启"

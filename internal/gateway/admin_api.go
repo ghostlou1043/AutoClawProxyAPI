@@ -54,6 +54,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, _ *http.Request) {
 		"api_auth_on": len(cfg.APIKeys) > 0,
 		"apikey_cnt":  len(cfg.APIKeys),
 		"checkin":     cfg.Checkin,
+		"thinking":    cfg.Thinking,
 		"proxy_stats": map[string]any{
 			"total":   len(proxySnap.Nodes),
 			"healthy": healthyNodes,
@@ -797,6 +798,7 @@ func (s *Server) handleAdminModels(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"models":      s.router.ListAllModelsForAdmin(),
 		"routing":     cfg.Routing,
+		"thinking":    cfg.Thinking,
 		"sync_status": s.router.SyncStatuses(),
 	})
 }
@@ -843,9 +845,10 @@ func (s *Server) handleAdminRefreshModels(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleAdminUpdateRouting(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		PrefixMode     *string             `json:"prefix_mode"`
-		DisabledModels *[]string           `json:"disabled_models"`
-		Aliases        map[string][]string `json:"aliases"`
+		PrefixMode     *string                `json:"prefix_mode"`
+		DisabledModels *[]string              `json:"disabled_models"`
+		Aliases        map[string][]string    `json:"aliases"`
+		Thinking       *config.ThinkingConfig `json:"thinking"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "参数解析失败: " + err.Error()})
@@ -861,6 +864,9 @@ func (s *Server) handleAdminUpdateRouting(w http.ResponseWriter, r *http.Request
 		if body.Aliases != nil {
 			c.Routing.Aliases = body.Aliases
 		}
+		if body.Thinking != nil {
+			c.Thinking = *body.Thinking
+		}
 		return nil
 	})
 	if err != nil {
@@ -868,8 +874,9 @@ func (s *Server) handleAdminUpdateRouting(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"message": "模型路由策略已保存并生效",
-		"routing": updated.Routing,
+		"message":  "模型路由与思考策略已保存并生效",
+		"routing":  updated.Routing,
+		"thinking": updated.Thinking,
 	})
 }
 
@@ -883,6 +890,7 @@ func (s *Server) handleAdminGetSettings(w http.ResponseWriter, _ *http.Request) 
 		"upstream":  cfg.Upstream,
 		"checkin":   cfg.Checkin,
 		"retry":     cfg.Retry,
+		"thinking":  cfg.Thinking,
 	})
 }
 
@@ -893,6 +901,7 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		Upstream *config.UpstreamConfig `json:"upstream"`
 		Checkin  *config.CheckinConfig  `json:"checkin"`
 		Retry    *config.RetryConfig    `json:"retry"`
+		Thinking *config.ThinkingConfig `json:"thinking"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "解析设置参数失败: " + err.Error()})
@@ -915,6 +924,9 @@ func (s *Server) handleAdminUpdateSettings(w http.ResponseWriter, r *http.Reques
 		}
 		if body.Retry != nil {
 			c.Retry = *body.Retry
+		}
+		if body.Thinking != nil {
+			c.Thinking = *body.Thinking
 		}
 		return nil
 	})

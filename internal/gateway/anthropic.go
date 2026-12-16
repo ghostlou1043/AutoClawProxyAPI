@@ -70,16 +70,18 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	payload, _, err := s.executeChatWithFailover(r.Context(), model, chatBody, stickyKey)
 	hb.Stop()
 	if err != nil {
-		writeAnthropicUpstreamError(w, err)
+		writeAnthropicUpstreamErrorWithHB(hb, err)
 		return
 	}
 	converted, err := translator.OpenAIToAnthropicResponse(payload, model)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadGateway, "api_error", "转换 Anthropic 响应失败: "+err.Error())
+		hb.WriteJSONObject(http.StatusBadGateway, map[string]any{
+			"type":  "error",
+			"error": map[string]any{"type": "api_error", "message": "转换 Anthropic 响应失败: " + err.Error()},
+		})
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = hb.Write(converted)
+	hb.WriteResponse(http.StatusOK, converted)
 }
 
 func writeAnthropicError(w http.ResponseWriter, status int, errType, message string) {
@@ -92,7 +94,7 @@ func writeAnthropicError(w http.ResponseWriter, status int, errType, message str
 	})
 }
 
-func writeAnthropicUpstreamError(w http.ResponseWriter, err error) {
+func classifyAnthropicUpstreamError(err error) (int, string, string) {
 	var uerr *protocol.UpstreamError
 	if errors.As(err, &uerr) {
 		status := uerr.HTTPStatus
@@ -108,8 +110,23 @@ func writeAnthropicUpstreamError(w http.ResponseWriter, err error) {
 		case protocol.ErrorKindClient:
 			errType = "invalid_request_error"
 		}
-		writeAnthropicError(w, status, errType, uerr.Message)
-		return
+		return status, errType, uerr.Message
 	}
-	writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
+	return http.StatusBadGateway, "api_error", err.Error()
+}
+
+func writeAnthropicUpstreamError(w http.ResponseWriter, err error) {
+	status, errType, msg := classifyAnthropicUpstreamError(err)
+	writeAnthropicError(w, status, errType, msg)
+}
+
+func writeAnthropicUpstreamErrorWithHB(hb *jsonHeartbeat, err error) {
+	status, errType, msg := classifyAnthropicUpstreamError(err)
+	hb.WriteJSONObject(status, map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    errType,
+			"message": msg,
+		},
+	})
 }

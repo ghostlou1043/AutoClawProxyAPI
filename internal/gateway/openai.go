@@ -79,11 +79,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	payload, _, err := s.executeChatWithFailover(r.Context(), meta.Model, rawBody, stickyKey)
 	hb.Stop()
 	if err != nil {
-		writeOpenAIUpstreamError(w, err)
+		writeOpenAIUpstreamErrorWithHB(hb, err)
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = hb.Write(payload)
+	hb.WriteResponse(http.StatusOK, payload)
 }
 
 // handleResponses 实现 OpenAI 兼容的 POST /v1/responses（含非流式与流式事件转换）。
@@ -147,16 +146,17 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	payload, _, err := s.executeChatWithFailover(r.Context(), model, chatBody, stickyKey)
 	hb.Stop()
 	if err != nil {
-		writeOpenAIUpstreamError(w, err)
+		writeOpenAIUpstreamErrorWithHB(hb, err)
 		return
 	}
 	converted, err := translator.OpenAIToResponsesResponse(payload, model)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadGateway, "server_error", "转换 Responses 响应失败: "+err.Error())
+		hb.WriteJSONObject(http.StatusBadGateway, map[string]any{
+			"error": map[string]any{"message": "转换 Responses 响应失败: " + err.Error(), "type": "server_error"},
+		})
 		return
 	}
-	w.WriteHeader(http.StatusOK)
-	_, _ = hb.Write(converted)
+	hb.WriteResponse(http.StatusOK, converted)
 }
 
 func (s *Server) streamOpenAIPassthrough(w http.ResponseWriter, body io.Reader, _ *accounts.Account) {
@@ -184,25 +184,188 @@ func (s *Server) streamOpenAIPassthrough(w http.ResponseWriter, body io.Reader, 
 	}
 }
 
+func (s *Server) buildThinkingPolicy(target accounts.RouteTarget) protocol.ThinkingPolicy {
+	tcfg := s.cfgMgr.Get().Thinking
+	return protocol.ThinkingPolicy{
+		Mode:                      tcfg.Mode,
+		HideReasoningWhenDisabled: tcfg.HideReasoningWhenDisabled,
+		AllowClientOverride:       tcfg.AllowClientOverride,
+		ModelOverride:             target.ThinkingOverride,
+	}
+}
+
 // executeChatWithFailover 执行带短时会话粘性、指数退避与自动切号故障转移的非流式对话请求。
 //
 // 主路径为内部流式聚合（见 nonstream.go）：先改发 stream:true，聚合 SSE
 // 后返回标准 JSON，规避上游 stream:false 不投递用户消息的缺陷。
 // 仅在两种情况下回退到直接非流式请求：流式聚合收到 0 帧，或流式
-// 请求报客户端类错误（个别模型不支持 stream 参数）。限流/额度/
-// 瞬态错误不回退，避免重复消耗。
+// 请求报普通客户端类错误（个别模型不支持 stream 参数）。HTTP 406（已在流式侧
+// 完成深度清洗兜底的内容风控）以及限流/额度/瞬态错误不回退，避免重复消耗或触发风控。
 func (s *Server) executeChatWithFailover(ctx context.Context, requestedModel string, chatBody []byte, stickyKey string) ([]byte, *accounts.Account, error) {
 	payload, acc, chunks, err := s.executeChatNonStreamViaStream(ctx, requestedModel, chatBody, stickyKey)
 	if err == nil {
 		return payload, acc, nil
 	}
-	if chunks == 0 || isClientUpstreamError(err) {
+	if !isNotAcceptableUpstreamError(err) && (chunks == 0 || isClientUpstreamError(err)) {
 		if s.logger != nil {
 			s.logger.Warn("Gateway", "非流式内部流式聚合未成功（chunks=%d err=%v），回退直接非流式请求", chunks, err)
 		}
 		return s.executeChatDirectWithFailover(ctx, requestedModel, chatBody, stickyKey)
 	}
 	return nil, nil, err
+}
+
+func isNotAcceptableUpstreamError(err error) bool {
+	var uerr *protocol.UpstreamError
+	if errors.As(err, &uerr) && uerr != nil {
+		return uerr.HTTPStatus == http.StatusNotAcceptable && uerr.Kind == protocol.ErrorKindClient
+	}
+	return false
+}
+
+func outboundChannelLabel(decision protocol.ThinkingDecision) string {
+	if decision.UseAnthropicDisable {
+		return "anthropic-nothink"
+	}
+	if decision.UpstreamEffort != "" {
+		if decision.HideReasoning {
+			return fmt.Sprintf("openai(mode=%s,effort=%s,hide=true)", decision.EffectiveMode, decision.UpstreamEffort)
+		}
+		return fmt.Sprintf("openai(mode=%s,effort=%s)", decision.EffectiveMode, decision.UpstreamEffort)
+	}
+	return fmt.Sprintf("openai(mode=%s)", decision.EffectiveMode)
+}
+
+func (s *Server) prepareOutboundRequestBody(target accounts.RouteTarget, chatBody []byte, level protocol.SanitizeLevel) (protocol.ThinkingDecision, []byte, error) {
+	policy := s.buildThinkingPolicy(target)
+	decision := protocol.ResolveThinkingDecision(chatBody, target.UpstreamModel, policy)
+	prepOpts := protocol.PrepareOptions{
+		TargetModel:     target.UpstreamModel,
+		MaxOutputTokens: target.MaxOutputTokens,
+		Level:           level,
+	}
+	if decision.UseAnthropicDisable {
+		anthBody, err := translator.OpenAIToAnthropicRequestWithOptions(chatBody, prepOpts, true)
+		return decision, anthBody, err
+	}
+	withThinking := protocol.ApplyThinkingToOpenAIBody(chatBody, decision, policy.AllowClientOverride)
+	outbound := protocol.PrepareOutboundChatBodyWithOptions(withThinking, prepOpts)
+	return decision, outbound, nil
+}
+
+func (s *Server) callUpstreamDirect(ctx context.Context, client *http.Client, baseURL, token string, target accounts.RouteTarget, chatBody []byte, level protocol.SanitizeLevel) ([]byte, protocol.ThinkingDecision, []byte, error) {
+	decision, outboundBody, convErr := s.prepareOutboundRequestBody(target, chatBody, level)
+	if convErr != nil {
+		return nil, decision, outboundBody, convErr
+	}
+	if decision.UseAnthropicDisable {
+		anthResp, errAnth := protocol.AnthropicMessages(ctx, client, protocol.ChatRequest{
+			BaseURL:     baseURL,
+			Token:       token,
+			Model:       target.UpstreamModel,
+			Body:        outboundBody,
+			PrePrepared: true,
+		})
+		if errAnth != nil {
+			return nil, decision, outboundBody, errAnth
+		}
+		respBytes, errConv := translator.AnthropicToOpenAIResponse(anthResp, target.UpstreamModel)
+		return respBytes, decision, outboundBody, errConv
+	}
+	respBytes, errCall := protocol.ChatCompletion(ctx, client, protocol.ChatRequest{
+		BaseURL:     baseURL,
+		Token:       token,
+		Model:       target.UpstreamModel,
+		Body:        outboundBody,
+		PrePrepared: true,
+	})
+	if errCall == nil && decision.HideReasoning {
+		respBytes = stripReasoningFromOpenAIResponse(respBytes)
+	}
+	return respBytes, decision, outboundBody, errCall
+}
+
+func (s *Server) callUpstreamStream(ctx context.Context, client *http.Client, baseURL, token string, target accounts.RouteTarget, chatBody []byte, level protocol.SanitizeLevel) (*http.Response, protocol.ThinkingDecision, []byte, error) {
+	decision, outboundBody, convErr := s.prepareOutboundRequestBody(target, chatBody, level)
+	if convErr != nil {
+		return nil, decision, outboundBody, convErr
+	}
+	if decision.UseAnthropicDisable {
+		anthResp, errAnth := protocol.AnthropicMessagesStream(ctx, client, protocol.ChatRequest{
+			BaseURL:     baseURL,
+			Token:       token,
+			Model:       target.UpstreamModel,
+			Body:        outboundBody,
+			PrePrepared: true,
+		})
+		if errAnth != nil {
+			return nil, decision, outboundBody, errAnth
+		}
+		anthResp.Body = translator.WrapAnthropicSSEAsOpenAI(anthResp.Body, target.UpstreamModel)
+		return anthResp, decision, outboundBody, nil
+	}
+	resp, errCall := protocol.ChatCompletionStream(ctx, client, protocol.ChatRequest{
+		BaseURL:     baseURL,
+		Token:       token,
+		Model:       target.UpstreamModel,
+		Body:        outboundBody,
+		PrePrepared: true,
+	})
+	if errCall == nil && decision.HideReasoning {
+		resp.Body = stripReasoningFromOpenAISSE(resp.Body)
+	}
+	return resp, decision, outboundBody, errCall
+}
+
+// logClientErrorAndDecide406 打印基于真实出站体的客户端错误诊断摘要：
+//   - 首轮（SanitizeStandard）遇 406 时返回 shouldRetry=true，通知外层切换至 SanitizeAggressive 原账号重试，
+//     且暂不污染账号失败统计；
+//   - 深度清洗后（SanitizeAggressive）仍遇 406 时将清洗前/常规出站/深度出站三阶段请求包落盘留存。
+func (s *Server) logClientErrorAndDecide406(
+	acc *accounts.Account,
+	target accounts.RouteTarget,
+	requestedModel string,
+	stream bool,
+	decision protocol.ThinkingDecision,
+	uerr *protocol.UpstreamError,
+	rawInbound []byte,
+	firstOutbound []byte,
+	currentOutbound []byte,
+	level protocol.SanitizeLevel,
+) bool {
+	channel := outboundChannelLabel(decision)
+	is406 := uerr.HTTPStatus == http.StatusNotAcceptable && uerr.Kind == protocol.ErrorKindClient
+	if uerr.Kind == protocol.ErrorKindClient && s.logger != nil {
+		stripped := protocol.StrippedInboundFields(rawInbound)
+		strippedHint := ""
+		if len(stripped) > 0 {
+			strippedHint = fmt.Sprintf(" 已剥离入站噪声字段=%v", stripped)
+		}
+		s.logger.Warn("Gateway", "账号 [%s] (%s) 客户端类错误(HTTP %d, 通道=%s, 清洗档=%d) 真实出站摘要: %s%s",
+			acc.Cred.DisplayLabel(), target.Region, uerr.HTTPStatus, channel, level, summarizeChatBody(currentOutbound), strippedHint)
+	}
+	if is406 && level == protocol.SanitizeStandard {
+		if s.logger != nil {
+			s.logger.Warn("Gateway", "账号 [%s] 上游 406(通道=%s)，切入深度清洗档位原账号重试（首轮不计入账号失败）",
+				acc.Cred.DisplayLabel(), channel)
+		}
+		return true
+	}
+	if is406 && level == protocol.SanitizeAggressive {
+		s.captureFinal406(
+			acc.Cred.DisplayLabel(),
+			string(target.Region),
+			requestedModel,
+			target.UpstreamModel,
+			channel,
+			stream,
+			uerr,
+			rawInbound,
+			firstOutbound,
+			currentOutbound,
+		)
+	}
+	return false
 }
 
 // executeChatDirectWithFailover 直接向上游发 stream:false 的非流式请求
@@ -217,7 +380,8 @@ func (s *Server) executeChatDirectWithFailover(ctx context.Context, requestedMod
 	maxAttempts := max(1, retryCfg.MaxRetries+1)
 	triedAccounts := make(map[string]bool)
 	var lastErr error
-	deepCleaned := false
+	sanitizeLevel := protocol.SanitizeStandard
+	var firstOutbound406 []byte
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		acc, target, ok := s.pickNextAccount(targets, stickyKey, triedAccounts)
@@ -242,13 +406,7 @@ func (s *Server) executeChatDirectWithFailover(ctx context.Context, requestedMod
 			}
 			continue
 		}
-		respBytes, errCall := protocol.ChatCompletion(ctx, client, protocol.ChatRequest{
-			BaseURL:         baseURL,
-			Token:           acc.Cred.AccessToken,
-			Model:           target.UpstreamModel,
-			Body:            chatBody,
-			MaxOutputTokens: target.MaxOutputTokens,
-		})
+		respBytes, decision, outboundBody, errCall := s.callUpstreamDirect(ctx, client, baseURL, acc.Cred.AccessToken, target, chatBody, sanitizeLevel)
 		if errCall == nil {
 			s.pool.ReportSuccess(acc.ID)
 			return respBytes, acc, nil
@@ -257,26 +415,18 @@ func (s *Server) executeChatDirectWithFailover(ctx context.Context, requestedMod
 		lastErr = errCall
 		var uerr *protocol.UpstreamError
 		if errors.As(errCall, &uerr) {
+			if s.logClientErrorAndDecide406(acc, target, requestedModel, false, decision, uerr, chatBody, firstOutbound406, outboundBody, sanitizeLevel) {
+				firstOutbound406 = outboundBody
+				sanitizeLevel = protocol.SanitizeAggressive
+				// 406 属请求内容风控而非账号故障：不污染账号失败统计，且释放名额确保单账号/末号场景也能发起深度清洗重试
+				delete(triedAccounts, acc.ID)
+				attempt--
+				continue
+			}
 			s.pool.ReportErrorForModel(acc.ID, target.UpstreamModel, uerr)
 			if s.logger != nil {
 				s.logger.Warn("Gateway", "账号 [%s] (%s) 调用模型 %s 失败 [%s]: %s",
 					acc.Cred.DisplayLabel(), target.Region, target.UpstreamModel, uerr.Kind, uerr.Message)
-			}
-			if uerr.Kind == protocol.ErrorKindClient && s.logger != nil {
-				s.logger.Warn("Gateway", "账号 [%s] (%s) 客户端类错误(HTTP %d) 请求摘要: %s",
-					acc.Cred.DisplayLabel(), target.Region, uerr.HTTPStatus, summarizeChatBody(chatBody))
-			}
-			// 406 兜底：上游对请求体内容预校验不过时返回空响应 406（客户端类、不切号）。
-			// 对请求体做一次深度清洗后重试（仅兜底一次，不消耗切号次数）。
-			if uerr.HTTPStatus == http.StatusNotAcceptable && uerr.Kind == protocol.ErrorKindClient && !deepCleaned {
-				deepCleaned = true
-				chatBody = protocol.DeepCleanChatBody(chatBody)
-				if s.logger != nil {
-					s.logger.Warn("Gateway", "账号 [%s] 上游 406，已深度清洗请求体后重试: %s",
-						acc.Cred.DisplayLabel(), summarizeChatBody(chatBody))
-				}
-				attempt--
-				continue
 			}
 			if !uerr.ShouldFailover() {
 				return nil, nil, uerr
@@ -307,7 +457,8 @@ func (s *Server) executeChatStreamWithFailover(ctx context.Context, requestedMod
 	maxAttempts := max(1, retryCfg.MaxRetries+1)
 	triedAccounts := make(map[string]bool)
 	var lastErr error
-	deepCleaned := false
+	sanitizeLevel := protocol.SanitizeStandard
+	var firstOutbound406 []byte
 
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		acc, target, ok := s.pickNextAccount(targets, stickyKey, triedAccounts)
@@ -332,13 +483,7 @@ func (s *Server) executeChatStreamWithFailover(ctx context.Context, requestedMod
 			}
 			continue
 		}
-		resp, errCall := protocol.ChatCompletionStream(ctx, client, protocol.ChatRequest{
-			BaseURL:         baseURL,
-			Token:           acc.Cred.AccessToken,
-			Model:           target.UpstreamModel,
-			Body:            chatBody,
-			MaxOutputTokens: target.MaxOutputTokens,
-		})
+		resp, decision, outboundBody, errCall := s.callUpstreamStream(ctx, client, baseURL, acc.Cred.AccessToken, target, chatBody, sanitizeLevel)
 		if errCall == nil {
 			s.pool.ReportSuccess(acc.ID)
 			return resp, acc, nil
@@ -347,26 +492,17 @@ func (s *Server) executeChatStreamWithFailover(ctx context.Context, requestedMod
 		lastErr = errCall
 		var uerr *protocol.UpstreamError
 		if errors.As(errCall, &uerr) {
+			if s.logClientErrorAndDecide406(acc, target, requestedModel, true, decision, uerr, chatBody, firstOutbound406, outboundBody, sanitizeLevel) {
+				firstOutbound406 = outboundBody
+				sanitizeLevel = protocol.SanitizeAggressive
+				delete(triedAccounts, acc.ID)
+				attempt--
+				continue
+			}
 			s.pool.ReportErrorForModel(acc.ID, target.UpstreamModel, uerr)
 			if s.logger != nil {
 				s.logger.Warn("Gateway", "账号 [%s] (%s) 流式调用模型 %s 失败 [%s]: %s",
 					acc.Cred.DisplayLabel(), target.Region, target.UpstreamModel, uerr.Kind, uerr.Message)
-			}
-			if uerr.Kind == protocol.ErrorKindClient && s.logger != nil {
-				s.logger.Warn("Gateway", "账号 [%s] (%s) 客户端类错误(HTTP %d) 请求摘要: %s",
-					acc.Cred.DisplayLabel(), target.Region, uerr.HTTPStatus, summarizeChatBody(chatBody))
-			}
-			// 406 兜底：上游对请求体内容预校验不过时返回空响应 406（客户端类、不切号）。
-			// 对请求体做一次深度清洗后重试（仅兜底一次，不消耗切号次数）。
-			if uerr.HTTPStatus == http.StatusNotAcceptable && uerr.Kind == protocol.ErrorKindClient && !deepCleaned {
-				deepCleaned = true
-				chatBody = protocol.DeepCleanChatBody(chatBody)
-				if s.logger != nil {
-					s.logger.Warn("Gateway", "账号 [%s] 上游 406，已深度清洗请求体后重试: %s",
-						acc.Cred.DisplayLabel(), summarizeChatBody(chatBody))
-				}
-				attempt--
-				continue
 			}
 			if !uerr.ShouldFailover() {
 				return nil, nil, uerr
@@ -471,15 +607,159 @@ func writeOpenAIError(w http.ResponseWriter, status int, errType, message string
 	})
 }
 
-func writeOpenAIUpstreamError(w http.ResponseWriter, err error) {
+func classifyOpenAIUpstreamError(err error) (int, string, string) {
 	var uerr *protocol.UpstreamError
 	if errors.As(err, &uerr) {
 		status := uerr.HTTPStatus
 		if status <= 0 {
 			status = http.StatusBadGateway
 		}
-		writeOpenAIError(w, status, string(uerr.Kind), uerr.Message)
-		return
+		return status, string(uerr.Kind), uerr.Message
 	}
-	writeOpenAIError(w, http.StatusBadGateway, "upstream_error", err.Error())
+	return http.StatusBadGateway, "upstream_error", err.Error()
+}
+
+func writeOpenAIUpstreamError(w http.ResponseWriter, err error) {
+	status, errType, msg := classifyOpenAIUpstreamError(err)
+	writeOpenAIError(w, status, errType, msg)
+}
+
+func writeOpenAIUpstreamErrorWithHB(hb *jsonHeartbeat, err error) {
+	status, errType, msg := classifyOpenAIUpstreamError(err)
+	hb.WriteJSONObject(status, map[string]any{
+		"error": map[string]any{
+			"message": msg,
+			"type":    errType,
+		},
+	})
+}
+
+// stripReasoningFromOpenAIResponse 从非流式 OpenAI Chat Completions 响应中移除 reasoning_content / reasoning 字段。
+func stripReasoningFromOpenAIResponse(raw []byte) []byte {
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return raw
+	}
+	choices, ok := payload["choices"].([]any)
+	if !ok {
+		return raw
+	}
+	changed := false
+	for _, chRaw := range choices {
+		ch, ok := chRaw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if msg, ok := ch["message"].(map[string]any); ok {
+			for _, k := range []string{"reasoning_content", "reasoning"} {
+				if _, exists := msg[k]; exists {
+					delete(msg, k)
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+// stripReasoningFromOpenAISSE 包装上游 OpenAI SSE 流，过滤掉强制思考模型（GLM-5.3/5.4）在 low 档下的思考过程字段。
+// 覆盖全部三入口（/v1/chat/completions、/v1/responses、/v1/messages）的流式与内部流式聚合非流式路径。
+func stripReasoningFromOpenAISSE(upstream io.ReadCloser) io.ReadCloser {
+	pr, pw := io.Pipe()
+	go func() {
+		defer func() { _ = upstream.Close() }()
+		defer func() { _ = pw.Close() }()
+
+		reader := bufio.NewReaderSize(upstream, 64*1024)
+		for {
+			line, err := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				trimmed := bytes.TrimSpace(line)
+				if bytes.HasPrefix(trimmed, []byte("data:")) {
+					payloadBytes := bytes.TrimSpace(trimmed[5:])
+					if bytes.Equal(payloadBytes, []byte("[DONE]")) {
+						if _, wErr := pw.Write([]byte("data: [DONE]\n\n")); wErr != nil {
+							return
+						}
+					} else if len(payloadBytes) > 0 {
+						filtered, keep := filterOpenAISSEChunkReasoning(payloadBytes)
+						if keep {
+							if _, wErr := pw.Write([]byte("data: ")); wErr != nil {
+								return
+							}
+							if _, wErr := pw.Write(filtered); wErr != nil {
+								return
+							}
+							if _, wErr := pw.Write([]byte("\n\n")); wErr != nil {
+								return
+							}
+						}
+					}
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return pr
+}
+
+// filterOpenAISSEChunkReasoning 删除单个 OpenAI SSE JSON 帧中的 delta.reasoning_content / delta.reasoning；
+// 若删完后该帧不含任何 content、role、tool_calls、finish_reason 或 usage，则返回 keep=false 跳过空帧。
+func filterOpenAISSEChunkReasoning(raw []byte) ([]byte, bool) {
+	var chunk map[string]any
+	if err := json.Unmarshal(raw, &chunk); err != nil {
+		return raw, true
+	}
+	choices, ok := chunk["choices"].([]any)
+	if !ok {
+		return raw, true
+	}
+	hadReasoning := false
+	hasMeaningful := chunk["usage"] != nil
+	for _, chRaw := range choices {
+		ch, ok := chRaw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fr, _ := ch["finish_reason"].(string); fr != "" {
+			hasMeaningful = true
+		}
+		if delta, ok := ch["delta"].(map[string]any); ok {
+			for _, k := range []string{"reasoning_content", "reasoning"} {
+				if _, exists := delta[k]; exists {
+					delete(delta, k)
+					hadReasoning = true
+				}
+			}
+			if c, _ := delta["content"].(string); c != "" {
+				hasMeaningful = true
+			}
+			if role, _ := delta["role"].(string); role != "" {
+				hasMeaningful = true
+			}
+			if tc, okTC := delta["tool_calls"].([]any); okTC && len(tc) > 0 {
+				hasMeaningful = true
+			}
+		}
+	}
+	if !hadReasoning {
+		return raw, true
+	}
+	if !hasMeaningful {
+		return nil, false
+	}
+	out, err := json.Marshal(chunk)
+	if err != nil {
+		return raw, true
+	}
+	return out, true
 }

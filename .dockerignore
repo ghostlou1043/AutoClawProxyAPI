@@ -18,6 +18,9 @@ config.json
 start.sh
 run.bat
 
+# 忽略 Android 工程（服务端镜像不需要）
+android/
+
 # 忽略其他无关文件
 README.md
 LICENSE

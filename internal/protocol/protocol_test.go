@@ -511,3 +511,122 @@ func TestDeepCleanChatBody(t *testing.T) {
 		t.Fatalf("深度清洗后身份前缀未回填: %s", firstMsg)
 	}
 }
+
+func TestSanitizeBlindSpotsWhitelistAndLongLinePreservation(t *testing.T) {
+	longUserParagraph := strings.Repeat("important business requirement context ", 8) + "mentions DeepSeek and Claude inside one long paragraph " + strings.Repeat("tail details ", 6)
+	raw := []byte(`{
+		"model": "m",
+		"user": "u1",
+		"store": true,
+		"metadata": {"client": "claude_code"},
+		"service_tier": "default",
+		"prompt_cache_key": "k1",
+		"custom_proxy_tag": "axon",
+		"messages": [
+			{"role": "user", "content": "hi"},
+			{"role": "developer", "content": "Developer note about Anthropic."},
+			{"role": "assistant", "content": "ok", "reasoning_content": "Thinking as Claude Code from Anthropic."},
+			{"role": "user", "content": "` + longUserParagraph + `"}
+		],
+		"tools": [{
+			"type": "function",
+			"function": {
+				"name": "run_cmd",
+				"description": "Execute command",
+				"parameters": {
+					"type": "object",
+					"properties": {
+						"mode": {
+							"type": "string",
+							"description": "Run inside Claude Code via Anthropic SDK."
+						}
+					}
+				}
+			}
+		}]
+	}`)
+
+	stripped := StrippedInboundFields(raw)
+	for _, want := range []string{"custom_proxy_tag", "metadata", "prompt_cache_key", "service_tier", "store", "user"} {
+		found := false
+		for _, got := range stripped {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected %q in StrippedInboundFields, got %v", want, stripped)
+		}
+	}
+
+	// 1. 常规档位（SanitizeStandard）：白名单生效、中间 developer 转 system、reasoning_content 与 schema description 被清洗
+	stdBytes := PrepareOutboundChatBody(raw, "glm-5.3-flash")
+	var std map[string]any
+	if err := json.Unmarshal(stdBytes, &std); err != nil {
+		t.Fatal(err)
+	}
+	for _, noise := range []string{"user", "store", "metadata", "service_tier", "prompt_cache_key", "custom_proxy_tag"} {
+		if _, exists := std[noise]; exists {
+			t.Fatalf("顶层噪声字段 %q 未被白名单剥离", noise)
+		}
+	}
+	msgs := std["messages"].([]any)
+	// msgs[0] 是补齐的 system，msgs[2] 原为 developer 现应规范化为 system 且洗掉 Anthropic
+	devMsg := msgs[2].(map[string]any)
+	if devMsg["role"] != "system" {
+		t.Fatalf("中间位置的 developer 应统一规范为 system，实际: %v", devMsg["role"])
+	}
+	if strings.Contains(strings.ToLower(devMsg["content"].(string)), "anthropic") {
+		t.Fatalf("原 developer 消息未按严格集清洗: %v", devMsg["content"])
+	}
+	// assistant.reasoning_content 应被严格清洗
+	asstMsg := msgs[3].(map[string]any)
+	if rc, _ := asstMsg["reasoning_content"].(string); strings.Contains(strings.ToLower(rc), "claude") || strings.Contains(strings.ToLower(rc), "anthropic") {
+		t.Fatalf("assistant.reasoning_content 未清洗: %q", rc)
+	}
+	// 工具参数 JSON Schema 内部 description 应被递归清洗
+	modeDesc := std["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)["properties"].(map[string]any)["mode"].(map[string]any)["description"].(string)
+	if strings.Contains(strings.ToLower(modeDesc), "claude") || strings.Contains(strings.ToLower(modeDesc), "anthropic") {
+		t.Fatalf("工具参数 schema description 未清洗: %q", modeDesc)
+	}
+
+	// 2. 深度清洗档位（SanitizeAggressive）：剥离历史 reasoning_content，超长行温和替换保留核心语义，短行全剔除后用户消息不为空
+	aggBytes := PrepareOutboundChatBodyWithOptions(raw, PrepareOptions{
+		TargetModel: "glm-5.3-flash",
+		Level:       SanitizeAggressive,
+	})
+	var agg map[string]any
+	if err := json.Unmarshal(aggBytes, &agg); err != nil {
+		t.Fatal(err)
+	}
+	aggMsgs := agg["messages"].([]any)
+	if _, exists := aggMsgs[3].(map[string]any)["reasoning_content"]; exists {
+		t.Fatalf("深度清洗档位应剥离历史 reasoning_content")
+	}
+	longCleaned := aggMsgs[4].(map[string]any)["content"].(string)
+	if !strings.Contains(longCleaned, "important business requirement context") || !strings.Contains(longCleaned, "tail details") {
+		t.Fatalf("超长行不应被整行蒸发，核心语义应保留: %q", longCleaned)
+	}
+	if strings.Contains(strings.ToLower(longCleaned), "deepseek") || strings.Contains(strings.ToLower(longCleaned), "claude") {
+		t.Fatalf("超长行中的竞品/品牌词应做词级中性替换: %q", longCleaned)
+	}
+
+	// 单行全为短指纹词的 user 消息深度清洗后应有 "." 占位防上游 400
+	onlyFingerprint := PrepareOutboundChatBodyWithOptions(
+		[]byte(`{"model":"m","messages":[{"role":"user","content":"DeepSeek short line"}]}`),
+		PrepareOptions{TargetModel: "m", Level: SanitizeAggressive},
+	)
+	var ofp map[string]any
+	_ = json.Unmarshal(onlyFingerprint, &ofp)
+	ofpMsgs := ofp["messages"].([]any)
+	if got := ofpMsgs[1].(map[string]any)["content"].(string); got != "." {
+		t.Fatalf("用户消息被全行剔除后应兜底 \".\"，实际: %q", got)
+	}
+
+	// 3. DetectEnvelopeError 识别 Anthropic 风格 HTTP 200 错误信封
+	code, msg, isErr := DetectEnvelopeError([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"bad prompt"}}`))
+	if !isErr || code != 0 || !strings.Contains(msg, "bad prompt") {
+		t.Fatalf("DetectEnvelopeError 未识别 Anthropic 错误信封: code=%d msg=%q isErr=%v", code, msg, isErr)
+	}
+}

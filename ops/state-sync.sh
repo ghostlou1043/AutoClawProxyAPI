@@ -43,6 +43,7 @@ push_state() {
 	tar -C "$STATE_DIR" \
 		--exclude='./mihomo*' \
 		--exclude='./config.example.json' \
+		--exclude='./data/dump406*' \
 		--exclude='*.tmp' \
 		-czf "$work" . 2>/dev/null || tar_rc=$?
 	if [ "$tar_rc" -ne 0 ] && [ "$tar_rc" -ne 1 ]; then

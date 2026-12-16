@@ -18,10 +18,11 @@ import (
 // ErrNoActiveAccount 表示账号池中已无任何已启用且未失效的账号，属于可控的调度侧瞬态状态。
 var ErrNoActiveAccount = errors.New("账号池中暂无有效账号")
 
-// RouteTarget 表示一条具体的上游路由目标（区域 + 剥离前缀后的裸模型名）。
+// RouteTarget 表示一条具体的上游路由目标（区域 + 剥离前缀后的裸模型名 + 可选单次思考覆盖）。
 type RouteTarget struct {
-	Region        protocol.Region
-	UpstreamModel string
+	Region           protocol.Region
+	UpstreamModel    string
+	ThinkingOverride string
 	// MaxOutputTokens 为该模型在模型目录中的单次输出上限；0 表示目录中
 	// 未收录（透传模型），不做封顶约束。
 	MaxOutputTokens int64
@@ -241,42 +242,100 @@ func (r *Router) ResolveTargets(requested string) ([]RouteTarget, error) {
 		return nil, fmt.Errorf("模型 %s 已被管理员禁用", modelName)
 	}
 
-	// 1. 检查是否命中自定义别名
+	// 1. 检查是否精确命中自定义别名（别名目标本身也可携带思考控制后缀，如 zai_auto-nothink）
 	if aliasTargets, ok := lookupAlias(modelName, cfg.Routing.Aliases); ok && len(aliasTargets) > 0 {
-		expanded := make([]RouteTarget, 0, len(aliasTargets)*2)
-		for _, targetSpec := range aliasTargets {
-			if isModelDisabled(targetSpec, cfg.Routing.DisabledModels) {
-				continue
-			}
-			expanded = append(expanded, r.resolveSingleSpec(targetSpec)...)
-		}
-		if len(expanded) == 0 {
-			if !r.hasActiveAccount(protocol.RegionCN) && !r.hasActiveAccount(protocol.RegionGlobal) {
-				return nil, ErrNoActiveAccount
-			}
-			return nil, fmt.Errorf("别名 %s 指向的目标模型均不可用或已禁用", modelName)
-		}
-		if len(expanded) > 1 {
-			r.mu.Lock()
-			offset := int(r.aliasRR[strings.ToLower(modelName)] % uint64(len(expanded)))
-			r.aliasRR[strings.ToLower(modelName)]++
-			r.mu.Unlock()
-			rotated := make([]RouteTarget, 0, len(expanded))
-			rotated = append(rotated, expanded[offset:]...)
-			rotated = append(rotated, expanded[:offset]...)
-			return rotated, nil
-		}
-		return expanded, nil
+		return r.expandAliasTargets(modelName, aliasTargets, cfg.Routing.DisabledModels, "")
 	}
 
-	targets := r.resolveSingleSpec(modelName)
+	// 1b. 若模型名带思考控制后缀（如 glm-5.3-flash-nothink / autoclawcn:zai_auto-nothink / <别名>-think-low），
+	// 且原名未在目录中精确命中，自动剥离后缀解析真实上游模型（或别名）并透传单次思考覆盖策略。
+	effectiveName, thinkingOverride := r.stripThinkingSuffixIfNotCatalog(modelName)
+	if thinkingOverride != "" {
+		if isModelDisabled(effectiveName, cfg.Routing.DisabledModels) {
+			return nil, fmt.Errorf("模型 %s 已被管理员禁用", effectiveName)
+		}
+		if aliasTargets, ok := lookupAlias(effectiveName, cfg.Routing.Aliases); ok && len(aliasTargets) > 0 {
+			return r.expandAliasTargets(effectiveName, aliasTargets, cfg.Routing.DisabledModels, thinkingOverride)
+		}
+	}
+
+	targets := r.resolveSingleSpec(effectiveName)
 	if len(targets) == 0 {
 		if !r.hasActiveAccount(protocol.RegionCN) && !r.hasActiveAccount(protocol.RegionGlobal) {
 			return nil, ErrNoActiveAccount
 		}
 		return nil, fmt.Errorf("未找到可用路由目标: %s", modelName)
 	}
+	if thinkingOverride != "" {
+		for i := range targets {
+			targets[i].ThinkingOverride = thinkingOverride
+		}
+	}
 	return targets, nil
+}
+
+// stripThinkingSuffixIfNotCatalog 尝试从模型标识末尾剥离思考档位后缀；
+// 若原始模型名（含去掉渠道前缀后的裸名）已在任一区域目录中精确存在，则不剥离。
+func (r *Router) stripThinkingSuffixIfNotCatalog(spec string) (string, string) {
+	baseModel, thinkMode, matched := protocol.ParseModelThinkingSuffix(spec)
+	if !matched {
+		return spec, ""
+	}
+	bareSpec := spec
+	low := strings.ToLower(spec)
+	switch {
+	case strings.HasPrefix(low, protocol.ChannelCN+":"):
+		bareSpec = strings.TrimSpace(spec[len(protocol.ChannelCN)+1:])
+	case strings.HasPrefix(low, protocol.ChannelGlobal+":"):
+		bareSpec = strings.TrimSpace(spec[len(protocol.ChannelGlobal)+1:])
+	}
+	if r.hasModelInRegion(protocol.RegionCN, bareSpec) || r.hasModelInRegion(protocol.RegionGlobal, bareSpec) {
+		return spec, ""
+	}
+	return baseModel, thinkMode
+}
+
+// expandAliasTargets 展开别名指向的目标列表并做跨目标轮询；
+// outerOverride 非空时（客户端请求 <别名>-<后缀>）优先于别名目标自身携带的后缀。
+func (r *Router) expandAliasTargets(aliasName string, aliasTargets []string, disabled []string, outerOverride string) ([]RouteTarget, error) {
+	expanded := make([]RouteTarget, 0, len(aliasTargets)*2)
+	for _, targetSpec := range aliasTargets {
+		if isModelDisabled(targetSpec, disabled) {
+			continue
+		}
+		baseSpec, innerOverride := r.stripThinkingSuffixIfNotCatalog(targetSpec)
+		if innerOverride != "" && isModelDisabled(baseSpec, disabled) {
+			continue
+		}
+		resolved := r.resolveSingleSpec(baseSpec)
+		effectiveOverride := innerOverride
+		if outerOverride != "" {
+			effectiveOverride = outerOverride
+		}
+		if effectiveOverride != "" {
+			for i := range resolved {
+				resolved[i].ThinkingOverride = effectiveOverride
+			}
+		}
+		expanded = append(expanded, resolved...)
+	}
+	if len(expanded) == 0 {
+		if !r.hasActiveAccount(protocol.RegionCN) && !r.hasActiveAccount(protocol.RegionGlobal) {
+			return nil, ErrNoActiveAccount
+		}
+		return nil, fmt.Errorf("别名 %s 指向的目标模型均不可用或已禁用", aliasName)
+	}
+	if len(expanded) > 1 {
+		r.mu.Lock()
+		offset := int(r.aliasRR[strings.ToLower(aliasName)] % uint64(len(expanded)))
+		r.aliasRR[strings.ToLower(aliasName)]++
+		r.mu.Unlock()
+		rotated := make([]RouteTarget, 0, len(expanded))
+		rotated = append(rotated, expanded[offset:]...)
+		rotated = append(rotated, expanded[:offset]...)
+		return rotated, nil
+	}
+	return expanded, nil
 }
 
 func (r *Router) resolveSingleSpec(spec string) []RouteTarget {

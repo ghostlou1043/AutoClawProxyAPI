@@ -36,8 +36,9 @@ const (
 
 // 上游业务端点路径。
 const (
-	PathChat             = "/autoclaw-proxy/proxy/autoclaw/v1/chat/completions"
-	PathModelsConfig     = "/autoclaw-proxy/proxy/autoclaw-model-config"
+	PathChat              = "/autoclaw-proxy/proxy/autoclaw/v1/chat/completions"
+	PathAnthropicMessages = "/autoclaw-proxy/proxy/autoclaw/v1/messages"
+	PathModelsConfig      = "/autoclaw-proxy/proxy/autoclaw-model-config"
 	PathRefreshToken     = "/userapi/v1/refresh"
 	PathWallets          = "/agent-assetmgr/api/v2/wallets?biz_app_id=autoclaw"
 	PathDailyCheckin     = "/autoclaw-proxy/proxy/autoclaw-task-complete"
@@ -178,6 +179,19 @@ func AttachChatHeaders(req *http.Request, token, model string) {
 	}
 	if m := strings.TrimSpace(model); m != "" {
 		req.Header.Set("X-Request-Model", m)
+	}
+}
+
+// AttachAnthropicHeaders 设置上游 Anthropic Messages 协议请求头（复用 AutoClaw 网关指纹头 + Anthropic 标准版本与密钥头）。
+func AttachAnthropicHeaders(req *http.Request, token, model string) {
+	AttachChatHeaders(req, token, model)
+	req.Header.Set("anthropic-version", "2023-06-01")
+	rawTok := strings.TrimSpace(token)
+	if strings.HasPrefix(strings.ToLower(rawTok), "bearer ") {
+		rawTok = strings.TrimSpace(rawTok[7:])
+	}
+	if rawTok != "" {
+		req.Header.Set("x-api-key", rawTok)
 	}
 }
 

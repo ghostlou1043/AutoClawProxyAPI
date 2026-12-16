@@ -531,3 +531,86 @@ func TestPoolStickySessionAndFailoverRebind(t *testing.T) {
 		t.Fatalf("原粘性账号冷却后应自动切号改绑: old=%s got=%v", first.ID, rebound)
 	}
 }
+
+func TestRouterThinkingSuffixAndAliasCombinations(t *testing.T) {
+	dir := t.TempDir()
+	authDir := filepath.Join(dir, "auths")
+	dataDir := filepath.Join(dir, "data")
+	_ = os.MkdirAll(authDir, 0o755)
+	_ = os.WriteFile(filepath.Join(authDir, "autoclawcn-c1.json"), []byte(`{"region":"cn","accessToken":"tok-c1","userId":"c1"}`), 0o600)
+
+	mgr, err := config.Load(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = mgr.Update(func(c *config.Config) error {
+		c.AuthDir = authDir
+		c.DataDir = dataDir
+		c.Routing.Aliases = map[string][]string{
+			"fast":      {"zai_auto-nothink"},
+			"smart":     {"zai_glm-5.4"},
+			"smart-hi":  {"zai_glm-5.4-think-high"},
+			"cn-direct": {"autoclawcn:zai_auto-nothink"},
+		}
+		return nil
+	})
+	pool, err := NewPool(mgr, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router := NewRouter(mgr, pool, nil, nil)
+	router.mu.Lock()
+	router.modelsByRegion[protocol.RegionCN] = []protocol.ModelMeta{
+		{ID: "zai_auto", MaxOutputTokens: 32768},
+		{ID: "zai_glm-5.4", MaxOutputTokens: 65536},
+		{ID: "custom-model-think", MaxOutputTokens: 16384},
+	}
+	router.mu.Unlock()
+
+	// 1. 别名目标自带思考后缀（保留目录 MaxOutputTokens 与 ThinkingOverride）
+	targets, err := router.ResolveTargets("fast")
+	if err != nil || len(targets) != 1 {
+		t.Fatalf("resolve alias with suffix target failed: targets=%+v err=%v", targets, err)
+	}
+	if targets[0].UpstreamModel != "zai_auto" || targets[0].ThinkingOverride != protocol.ThinkingModeDisabled || targets[0].MaxOutputTokens != 32768 {
+		t.Fatalf("unexpected target for alias fast: %+v", targets[0])
+	}
+
+	// 2. 请求 <别名>-think-low 命中别名并透传单次思考覆盖
+	targets, err = router.ResolveTargets("smart-think-low")
+	if err != nil || len(targets) != 1 {
+		t.Fatalf("resolve alias + request suffix failed: targets=%+v err=%v", targets, err)
+	}
+	if targets[0].UpstreamModel != "zai_glm-5.4" || targets[0].ThinkingOverride != protocol.ThinkingModeLow || targets[0].MaxOutputTokens != 65536 {
+		t.Fatalf("unexpected target for smart-think-low: %+v", targets[0])
+	}
+
+	// 3. 请求侧后缀优先覆盖别名目标内层后缀
+	targets, err = router.ResolveTargets("smart-hi-nothink")
+	if err != nil || len(targets) != 1 {
+		t.Fatalf("resolve alias inner+outer suffix failed: targets=%+v err=%v", targets, err)
+	}
+	if targets[0].UpstreamModel != "zai_glm-5.4" || targets[0].ThinkingOverride != protocol.ThinkingModeDisabled {
+		t.Fatalf("outer suffix should override inner alias suffix, got: %+v", targets[0])
+	}
+
+	// 4. 渠道前缀 + 思考后缀（含别名目标中的渠道前缀+后缀）
+	for _, spec := range []string{"autoclawcn:zai_auto-nothink", "cn-direct"} {
+		targets, err = router.ResolveTargets(spec)
+		if err != nil || len(targets) != 1 {
+			t.Fatalf("resolve %s failed: targets=%+v err=%v", spec, targets, err)
+		}
+		if targets[0].Region != protocol.RegionCN || targets[0].UpstreamModel != "zai_auto" || targets[0].ThinkingOverride != protocol.ThinkingModeDisabled || targets[0].MaxOutputTokens != 32768 {
+			t.Fatalf("unexpected target for %s: %+v", spec, targets[0])
+		}
+	}
+
+	// 5. 精确命中模型目录中本身含 -think 的模型名时，不误剥离
+	targets, err = router.ResolveTargets("custom-model-think")
+	if err != nil || len(targets) != 1 {
+		t.Fatalf("resolve catalog model with -think failed: targets=%+v err=%v", targets, err)
+	}
+	if targets[0].UpstreamModel != "custom-model-think" || targets[0].ThinkingOverride != "" || targets[0].MaxOutputTokens != 16384 {
+		t.Fatalf("catalog model should not strip suffix: %+v", targets[0])
+	}
+}

@@ -49,6 +49,7 @@ type Server struct {
 	mihomoMgr *mihomo.Manager
 	scheduler *scheduler.Engine
 	logger    *logging.Logger
+	dump406   *dump406Store
 	startedAt time.Time
 
 	oauthMu       sync.Mutex
@@ -80,6 +81,7 @@ func NewServer(
 		proxyMgr:      proxyMgr,
 		scheduler:     sched,
 		logger:        logger,
+		dump406:       newDump406Store(maxDump406Files),
 		startedAt:     time.Now(),
 		oauthSessions: make(map[string]oauthSession),
 		smsSessions:   make(map[string]smsLoginSession),
@@ -165,11 +167,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/admin/models/refresh", s.withPanelAuth(s.handleAdminRefreshModels))
 	mux.HandleFunc("PUT /api/admin/models/routing", s.withPanelAuth(s.handleAdminUpdateRouting))
 
-	// 系统设置与日志
+	// 系统设置、日志与 406 失败样本抓包
 	mux.HandleFunc("GET /api/admin/settings", s.withPanelAuth(s.handleAdminGetSettings))
 	mux.HandleFunc("PUT /api/admin/settings", s.withPanelAuth(s.handleAdminUpdateSettings))
 	mux.HandleFunc("GET /api/admin/logs", s.withPanelAuth(s.handleAdminLogs))
 	mux.HandleFunc("DELETE /api/admin/logs", s.withPanelAuth(s.handleAdminClearLogs))
+	mux.HandleFunc("GET /api/admin/dump406", s.withPanelAuth(s.handleAdminListDump406))
+	mux.HandleFunc("GET /api/admin/dump406/{id}", s.withPanelAuth(s.handleAdminGetDump406))
+	mux.HandleFunc("DELETE /api/admin/dump406/{id}", s.withPanelAuth(s.handleAdminDeleteDump406One))
+	mux.HandleFunc("DELETE /api/admin/dump406", s.withPanelAuth(s.handleAdminClearDump406))
 
 	// 内嵌单页 Web 控制台
 	mux.HandleFunc("GET /", s.handleConsoleIndex)
