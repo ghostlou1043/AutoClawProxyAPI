@@ -175,9 +175,15 @@ type sseChunk struct {
 		} `json:"delta"`
 	} `json:"choices"`
 	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		TotalTokens         int `json:"total_tokens"`
+		PromptTokensDetails *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
+		InputTokensDetails *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"input_tokens_details"`
 	} `json:"usage"`
 }
 
@@ -251,6 +257,17 @@ func aggregateChatCompletionStreamWithOptions(body io.Reader, requestedModel str
 				"prompt_tokens":     chunk.Usage.PromptTokens,
 				"completion_tokens": chunk.Usage.CompletionTokens,
 				"total_tokens":      chunk.Usage.TotalTokens,
+			}
+			cached := 0
+			if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+				cached = chunk.Usage.PromptTokensDetails.CachedTokens
+			} else if chunk.Usage.InputTokensDetails != nil && chunk.Usage.InputTokensDetails.CachedTokens > 0 {
+				cached = chunk.Usage.InputTokensDetails.CachedTokens
+			}
+			if cached > 0 {
+				usage["prompt_tokens_details"] = map[string]any{
+					"cached_tokens": cached,
+				}
 			}
 		}
 		return true

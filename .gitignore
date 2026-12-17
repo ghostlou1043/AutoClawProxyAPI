@@ -38,6 +38,8 @@ proxies.json
 proxypool.json
 mihomo_bridge.json
 balance_history.json
+token_usage.json
+token_usage.json.corrupt-*.bak
 state.json
 auths/
 data/

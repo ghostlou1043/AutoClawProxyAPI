@@ -15,6 +15,7 @@ import (
 	"autoclaw2api/internal/accounts"
 	"autoclaw2api/internal/protocol"
 	"autoclaw2api/internal/translator"
+	"autoclaw2api/internal/usage"
 )
 
 // handleListModels 实现 OpenAI 兼容的 GET /v1/models。
@@ -64,24 +65,27 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	stickyKey := deriveStickySessionKey(meta.Model, rawBody, rawBody)
 
 	if meta.Stream {
-		resp, usedAcc, err := s.executeChatStreamWithFailover(r.Context(), meta.Model, rawBody, stickyKey)
+		streamBody := ensureStreamIncludeUsage(rawBody)
+		resp, usedAcc, err := s.executeChatStreamWithFailover(r.Context(), meta.Model, streamBody, stickyKey)
 		if err != nil {
 			writeOpenAIUpstreamError(w, err)
 			return
 		}
-		defer func() { _ = resp.Body.Close() }()
-		s.streamOpenAIPassthrough(w, resp.Body, usedAcc)
+		sniffBody := s.wrapStreamForUsage(resp.Body, meta.Model, usedAcc, usage.ProtocolOpenAIChat)
+		defer func() { _ = sniffBody.Close() }()
+		s.streamOpenAIPassthrough(w, sniffBody, usedAcc)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	hb := startJSONHeartbeat(w)
-	payload, _, err := s.executeChatWithFailover(r.Context(), meta.Model, rawBody, stickyKey)
+	payload, usedAcc, err := s.executeChatWithFailover(r.Context(), meta.Model, rawBody, stickyKey)
 	hb.Stop()
 	if err != nil {
 		writeOpenAIUpstreamErrorWithHB(hb, err)
 		return
 	}
+	s.recordNonStreamUsage(payload, meta.Model, usedAcc, usage.ProtocolOpenAIChat)
 	hb.WriteResponse(http.StatusOK, payload)
 }
 
@@ -106,12 +110,13 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	stickyKey := deriveStickySessionKey(model, rawBody, chatBody)
 
 	if stream {
-		resp, _, err := s.executeChatStreamWithFailover(r.Context(), model, chatBody, stickyKey)
+		resp, usedAcc, err := s.executeChatStreamWithFailover(r.Context(), model, chatBody, stickyKey)
 		if err != nil {
 			writeOpenAIUpstreamError(w, err)
 			return
 		}
-		defer func() { _ = resp.Body.Close() }()
+		sniffBody := s.wrapStreamForUsage(resp.Body, model, usedAcc, usage.ProtocolOpenAIResponses)
+		defer func() { _ = sniffBody.Close() }()
 
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -121,7 +126,7 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 
 		flusher, _ := w.(http.Flusher)
 		conv := translator.NewResponsesStreamConverter(model)
-		scanSSEData(resp.Body, func(data []byte) bool {
+		scanSSEData(sniffBody, func(data []byte) bool {
 			for _, frame := range conv.ProcessSSEData(data) {
 				if _, err := w.Write(frame); err != nil {
 					return false
@@ -143,12 +148,13 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	hb := startJSONHeartbeat(w)
-	payload, _, err := s.executeChatWithFailover(r.Context(), model, chatBody, stickyKey)
+	payload, usedAcc, err := s.executeChatWithFailover(r.Context(), model, chatBody, stickyKey)
 	hb.Stop()
 	if err != nil {
 		writeOpenAIUpstreamErrorWithHB(hb, err)
 		return
 	}
+	s.recordNonStreamUsage(payload, model, usedAcc, usage.ProtocolOpenAIResponses)
 	converted, err := translator.OpenAIToResponsesResponse(payload, model)
 	if err != nil {
 		hb.WriteJSONObject(http.StatusBadGateway, map[string]any{
@@ -762,4 +768,60 @@ func filterOpenAISSEChunkReasoning(raw []byte) ([]byte, bool) {
 		return raw, true
 	}
 	return out, true
+}
+
+func ensureStreamIncludeUsage(chatBody []byte) []byte {
+	var payload map[string]any
+	if err := json.Unmarshal(chatBody, &payload); err != nil {
+		return chatBody
+	}
+	if raw, exists := payload["stream_options"]; !exists || raw == nil {
+		payload["stream_options"] = map[string]any{"include_usage": true}
+	} else if opts, ok := raw.(map[string]any); ok {
+		if _, hasInclude := opts["include_usage"]; !hasInclude {
+			opts["include_usage"] = true
+		} else {
+			return chatBody
+		}
+	} else {
+		return chatBody
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return chatBody
+	}
+	return encoded
+}
+
+func accountUsageMeta(acc *accounts.Account) (region string, label string) {
+	if acc == nil {
+		return "", ""
+	}
+	return string(acc.Cred.Region), acc.Cred.DisplayLabel()
+}
+
+func (s *Server) wrapStreamForUsage(body io.ReadCloser, model string, acc *accounts.Account, clientProto usage.APIProtocol) io.ReadCloser {
+	if s.usage == nil || body == nil {
+		return body
+	}
+	region, label := accountUsageMeta(acc)
+	// executeChatStreamWithFailover 统一产出 OpenAI Chat SSE（含 zai_auto 内部 Anthropic 0 思考转换流）
+	return usage.WrapReadCloser(body, usage.ProtocolOpenAIChat, func(snap usage.UsageSnapshot, _ bool) {
+		if snap.HasUsage {
+			s.usage.RecordUsage(model, region, label, string(clientProto), snap.InputTokens, snap.OutputTokens, snap.CachedTokens, snap.TotalTokens)
+		}
+	})
+}
+
+func (s *Server) recordNonStreamUsage(payload []byte, model string, acc *accounts.Account, clientProto usage.APIProtocol) {
+	if s.usage == nil || len(payload) == 0 {
+		return
+	}
+	sniffer := usage.NewSSESniffer(usage.ProtocolOpenAIChat)
+	sniffer.ParseJSONPayload(payload)
+	snap := sniffer.Snapshot()
+	if snap.HasUsage {
+		region, label := accountUsageMeta(acc)
+		s.usage.RecordUsage(model, region, label, string(clientProto), snap.InputTokens, snap.OutputTokens, snap.CachedTokens, snap.TotalTokens)
+	}
 }

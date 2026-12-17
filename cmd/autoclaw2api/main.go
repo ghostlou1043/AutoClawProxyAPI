@@ -69,6 +69,7 @@ func main() {
 	mihomoMgr.Start(ctx)
 	proxyMgr.Start(ctx)
 	sched.Start(ctx)
+	srv.Start(ctx)
 
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,

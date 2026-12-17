@@ -69,7 +69,20 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, _ *http.Request) {
 		},
 		"stats":       stats,
 		"model_count": len(models),
+		"update":      s.cachedUpdateStatus(),
 	})
+}
+
+func (s *Server) cachedUpdateStatus() any {
+	if s.updater == nil {
+		return map[string]any{
+			"current_version": config.Version,
+			"latest_version":  config.Version,
+			"has_update":      false,
+			"enabled":         false,
+		}
+	}
+	return s.updater.CachedStatus()
 }
 
 func (s *Server) handleAdminListAccounts(w http.ResponseWriter, _ *http.Request) {
@@ -971,4 +984,46 @@ func (s *Server) handleAdminClearLogs(w http.ResponseWriter, _ *http.Request) {
 		s.logger.Clear()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"message": "内存日志已清空"})
+}
+
+func (s *Server) handleAdminTokenUsage(w http.ResponseWriter, r *http.Request) {
+	days := 14
+	if q := strings.TrimSpace(r.URL.Query().Get("days")); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			days = n
+		}
+	}
+	if s.usage == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"days": days})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.usage.Query(days))
+}
+
+func (s *Server) handleAdminClearTokenUsage(w http.ResponseWriter, _ *http.Request) {
+	if s.usage == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"message": "已清空全部 Token 用量统计"})
+		return
+	}
+	if err := s.usage.Clear(); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "清空 Token 统计失败: " + err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"message": "已清空全部 Token 用量统计"})
+}
+
+func (s *Server) handleAdminGetUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.updater == nil {
+		writeJSON(w, http.StatusOK, s.cachedUpdateStatus())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.updater.Check(r.Context(), false))
+}
+
+func (s *Server) handleAdminCheckUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.updater == nil {
+		writeJSON(w, http.StatusOK, s.cachedUpdateStatus())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.updater.Check(r.Context(), true))
 }

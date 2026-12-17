@@ -235,7 +235,7 @@ func TestStickySessionAcrossAllThreeEndpointsAndStreamIncludeUsage(t *testing.T)
 		}
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		seenAuths = append(seenAuths, r.Header.Get("Authorization"))
+		seenAuths = append(seenAuths, r.Header.Get("X-Authorization"))
 		if isStream, _ := body["stream"].(bool); isStream {
 			if so, ok := body["stream_options"].(map[string]any); ok && so["include_usage"] == true {
 				seenStreamUsage.Store(true)
@@ -269,7 +269,7 @@ func TestStickySessionAcrossAllThreeEndpointsAndStreamIncludeUsage(t *testing.T)
 			t.Fatalf("chat 请求失败: %d %s", rec.Code, rec.Body.String())
 		}
 	}
-	if len(seenAuths) != 2 || seenAuths[0] != seenAuths[1] {
+	if len(seenAuths) != 2 || seenAuths[0] == "" || seenAuths[0] != seenAuths[1] {
 		t.Fatalf("多轮同前缀 /v1/chat/completions 未保持粘性: %+v", seenAuths)
 	}
 
@@ -285,7 +285,7 @@ func TestStickySessionAcrossAllThreeEndpointsAndStreamIncludeUsage(t *testing.T)
 			t.Fatalf("responses 流式请求失败: %d %s", rec.Code, rec.Body.String())
 		}
 	}
-	if len(seenAuths) != 2 || seenAuths[0] != seenAuths[1] {
+	if len(seenAuths) != 2 || seenAuths[0] == "" || seenAuths[0] != seenAuths[1] {
 		t.Fatalf("/v1/responses 显式 prompt_cache_key 未保持粘性: %+v", seenAuths)
 	}
 	if !seenStreamUsage.Load() {
@@ -304,7 +304,7 @@ func TestStickySessionAcrossAllThreeEndpointsAndStreamIncludeUsage(t *testing.T)
 			t.Fatalf("anthropic 请求失败: %d %s", rec.Code, rec.Body.String())
 		}
 	}
-	if len(seenAuths) != 2 || seenAuths[0] != seenAuths[1] {
+	if len(seenAuths) != 2 || seenAuths[0] == "" || seenAuths[0] != seenAuths[1] {
 		t.Fatalf("/v1/messages metadata.user_id 未保持粘性: %+v", seenAuths)
 	}
 }
